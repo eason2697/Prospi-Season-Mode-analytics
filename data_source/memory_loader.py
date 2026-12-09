@@ -252,7 +252,7 @@ def _estimate_star(
     recovery: int = 50,
     red_trait_count: int = 0,
 ) -> int:
-    """估算星等 (70..650)，對齊《野球魂 2024-2025》實機回歸與選秀錨點尺度。"""
+    """估算星等 (70..650)，對齊《職棒野球魂 2026》實機回歸與選秀錨點尺度。"""
     if main_position == "P":
         sum_pwr = sum(p.power for p in pitch_slots)
         sum_ctl = sum(p.control for p in pitch_slots)
@@ -531,7 +531,7 @@ def parse_player_record(
         salary=_u32(raw, PLAYER_SALARY_OFFSET),
         prev_salary=_u32(raw, PLAYER_PREV_SALARY_OFFSET),
         growth_ceilings=parse_growth_ceilings(growth_raw),
-        red_traits=_extract_red_traits(raw),
+        red_traits=red_traits,
         pitcher_stats=pitcher_stats,
         batter_stats=batter_stats,
         address=address,
@@ -649,7 +649,7 @@ def parse_draft_record(
         actual_star=None,
         estimated_star=estimated_star,
         growth_ceilings=parse_growth_ceilings(growth_raw),
-        red_traits=_extract_red_traits(raw),
+        red_traits=red_traits,
         address=address,
         player_uid=_u32(raw, PLAYER_UID_OFFSET),
         draft_origin=DRAFT_ORIGIN_MAP.get(raw[DRAFT_ORIGIN_OFFSET], ""),

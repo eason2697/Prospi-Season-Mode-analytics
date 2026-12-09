@@ -149,7 +149,7 @@ TEAM_PITCHER_SLOT_LAYOUT: tuple[tuple[int, str, int], ...] = (
     (16, "CL", 0),
 )
 
-# 《職棒野球魂 2024-2025》球員類型 (選手タイプ) 完整映射表
+# 《職棒野球魂 2026》球員類型 (選手タイプ) 完整映射表
 # 目前 memory_loader.py 尚未有經驗證的原始 Enum Offset，保留完整 ID 對照表；
 # 當 player_type_id 為 None 時，由 core/classifier.py 依球員能力結構自動推斷。
 PITCHER_PLAYER_TYPES: dict[int, str] = {

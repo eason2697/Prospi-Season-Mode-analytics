@@ -163,8 +163,8 @@ class TestUIPerformanceRefactor(unittest.TestCase):
         starter_badge_widget = cf_card._starter_badge
         mound_first_row = wr._mound_card._row_pool[0][0]
 
-        self.app.team_var.set("0: 阪神")
-        self.app._on_team_selected("0: 阪神")
+        self.app.team_var.set("0: 巨人")
+        self.app._on_team_selected("0: 巨人")
         wr._mound_card._handle_tab_change("RP")
         wr._mound_card._handle_tab_change("SP")
 
