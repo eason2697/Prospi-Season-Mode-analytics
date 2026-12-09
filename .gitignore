@@ -1,0 +1,21 @@
+# Python 暫存與虛擬環境
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# 專案執行期產生的日誌與個人偏好
+logs/
+
+# 打包工具產物 (PyInstaller)
+build/
+dist/
+*.spec
+
+# 匯出或打包檢視用的暫存檔
+project_bundle.txt
+*.log
+
+# 編輯器與系統暫存
+.vscode/
+.DS_Store
