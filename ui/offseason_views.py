@@ -1545,7 +1545,7 @@ class ScoutingRadarView(ctk.CTkFrame):
 
         self._foreign_status_lbl = ctk.CTkLabel(
             top_bar,
-            text="尚未掃描實機新洋將池（目前以聯盟洋將預覽，進入「新外国人選手獲得」後按掃描繞過迷霧）",
+            text="尚未掃描實機新洋將池（目前以聯盟洋將預覽；派出球探並有候選人進入候補名單後按掃描即可繞過 ? 迷霧）",
             font=ctk.CTkFont(size=12),
             text_color=FG_MUTED,
         )

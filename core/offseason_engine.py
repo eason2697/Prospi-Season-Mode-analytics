@@ -1888,8 +1888,10 @@ def evaluate_foreign_scout_pool(
         pitch_mix = _format_foreign_pitch_mix(p)
 
         if mode == FOREIGN_SCOUT_MODE_FARM:
-            # Mode B: 嚴格篩選 Age <= 23 且 Potential - Star >= 80
-            if not (0 < age <= 23) or headroom < 80:
+            # Mode B: 嚴格篩選 Age <= 23；有實機潛力欄時要求 headroom >= 80，
+            # 0xE90 精簡球探表無潛力欄 (growth_ceiling=None) 時改採年齡推估門檻 headroom >= 40
+            min_headroom = 80 if p.growth_ceiling is not None else 40
+            if not (0 < age <= 23) or headroom < min_headroom:
                 continue
 
             if pos_flt in valid_pos and pos_flt in cand_positions:
@@ -1908,7 +1910,12 @@ def evaluate_foreign_scout_pool(
             )
             tag = "[二軍養成潛力股]"
             quota_note = "二軍育成不佔一軍格"
-            reasons: list[str] = [f"{age}歲", f"成長空間+{headroom}★", f"潛力{format_grade_value(pot_score)}"]
+            pot_label = (
+                f"潛力{format_grade_value(pot_score)}"
+                if p.growth_ceiling is not None
+                else f"潛力推估{format_grade_value(pot_score)}"
+            )
+            reasons: list[str] = [f"{age}歲", f"成長空間+{headroom}★", pot_label]
             if is_farm_match:
                 reasons.append(f"填補{best_pos}潛力空缺")
             if trait_pen == 0.0:

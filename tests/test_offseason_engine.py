@@ -452,6 +452,25 @@ class TestOffseasonEngine(unittest.TestCase):
         self.assertEqual(rep_b.candidates[0].tag, "[二軍養成潛力股]")
         self.assertGreaterEqual(rep_b.candidates[0].growth_headroom, 80)
 
+        # Mode B (0xE90 精簡洋將表無 growth_ceiling): 23 歲新洋將應以推估門檻保留，34 歲老將仍被排除
+        compact_young = self._make_batter(
+            "CompactYoung23", team_id=57, pos="2B", birth_year=2007, is_foreign=True,
+            star=289, ceilings=[], field_val=60,
+        )
+        compact_old = self._make_batter(
+            "CompactVet34", team_id=57, pos="2B", birth_year=1996, is_foreign=True,
+            star=335, ceilings=[], field_val=62,
+        )
+        rep_b_compact = evaluate_foreign_scout_pool(
+            [weak_1b],
+            [compact_young, compact_old],
+            ctx,
+            mode=FOREIGN_SCOUT_MODE_FARM,
+            season_year=2030,
+        )
+        self.assertEqual([c.player.name for c in rep_b_compact.candidates], ["CompactYoung23"])
+        self.assertIn("潛力推估", rep_b_compact.candidates[0].reason)
+
     def test_spring_camp_planner_conversion_trait_fix_and_stat_focus(self) -> None:
         from core.offseason_engine import generate_spring_camp_plans
         from ui.offseason_views import parse_table_sort_key

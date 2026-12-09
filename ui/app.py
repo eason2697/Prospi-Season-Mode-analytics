@@ -1284,9 +1284,9 @@ class ProspiAnalyticsApp(ctk.CTk):
         else:
             self.scouting_view.set_foreign_pool(
                 [],
-                status_text="未偵測到新洋將球探池（請先進入遊戲內「新外国人選手獲得」畫面再按掃描）",
+                status_text="球探候補名單目前為空（請先在遊戲內派出球探，待回報候選人進入「補強新外籍選手 候補名單」後再按掃描）",
             )
-            self.status_label.configure(text="目前記憶體中未發現新洋將球探池", text_color="#fb923c")
+            self.status_label.configure(text="目前球探候補名單為空（尚無回報候選洋將）", text_color="#fb923c")
 
     def _on_foreign_pool_not_found(self) -> None:
         self.scouting_view.scan_foreign_btn.configure(state="normal", text="掃描新洋將池 (Live)")
