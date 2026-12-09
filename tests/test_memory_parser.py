@@ -915,6 +915,96 @@ class TestMemoryParser(unittest.TestCase):
         self.assertEqual([p.name for p in pool], ["ダットン ダグラス", "バイロン アダム"])
         self.assertTrue(all(p.market_type == "FOREIGN_SCOUT" for p in pool))
 
+    def test_load_draft_pool_merges_split_heap_clusters_and_syncs_picked_via_meta(self) -> None:
+        from core.constants import (
+            DRAFT_META_FUTURE_STAR_OFFSET,
+            DRAFT_META_PICKED_ROUND_OFFSET,
+            DRAFT_META_PTR_ADJUST,
+            DRAFT_META_TAG_OFFSET,
+            DRAFT_META_UNPICKED_VALUE,
+            DRAFT_POOL_TEAM_ID,
+        )
+
+        # 建立模擬記憶體：
+        # Region 1 (0x103900000): 2 名主區塊新秀 + 全部 4 份 0xA0 元資料表 (含 tag=1/5/6 與 1 名已指名)
+        # Region 2 (0x114CA0000): 相距 > 0x600000 的另外 2 名分散堆積區新秀 (含 1 名已於第 1 輪被指名)
+        # Region 3 (0x1031F0000): 無元資料表的靜態樣板新秀 (應被排除)
+        r1_base = 0x103900000
+        r2_base = 0x114CA0000
+        r3_base = 0x1031F0000
+
+        r1 = bytearray(0x20000)
+        r2 = bytearray(0x10000)
+        r3 = bytearray(0x10000)
+
+        def write_prospect(buf: bytearray, off: int, name: str, birth_year: int) -> None:
+            buf[off + 0x30 : off + 0x54] = _make_valid_pitch_block()
+            nb = name.encode("utf-8") + b"\x00"
+            buf[off + 0x914 : off + 0x914 + len(nb)] = nb
+            buf[off + 0xA16] = DRAFT_POOL_TEAM_ID
+            buf[off + 0xA17] = DRAFT_POOL_TEAM_ID
+            struct.pack_into("<H", buf, off + 0xA18, birth_year)
+            struct.pack_into("<H", buf, off + 0xA30, 0 << 3)
+
+        p1_addr = r1_base + 0x1000
+        p2_addr = r1_base + 0x5000
+        p3_addr = r2_base + 0x1000
+        p4_addr = r2_base + 0x5000
+        tpl_addr = r3_base + 0x1000
+
+        write_prospect(r1, 0x1000, "主區未選一", 2016)
+        write_prospect(r1, 0x5000, "主區未選二", 2015)
+        write_prospect(r2, 0x1000, "跨區未選三", 2014)
+        write_prospect(r2, 0x5000, "跨區已選四", 2013)
+        write_prospect(r3, 0x1000, "靜態樣板五", 2012)
+
+        # 在 Region 1 的 0x10000 處寫入 4 份 0xA0 元資料條目（對應 p1..p4，不涵蓋靜態樣板）
+        meta_specs = [
+            (0x10000, p1_addr, DRAFT_META_UNPICKED_VALUE, 460, 6),
+            (0x100A0, p2_addr, DRAFT_META_UNPICKED_VALUE, 420, 1),
+            (0x10140, p3_addr, DRAFT_META_UNPICKED_VALUE, 395, 5),
+            (0x101E0, p4_addr, 1, 470, 6),  # 第 1 輪已被指名
+        ]
+        for m_off, p_addr, picked_val, f_star, tag_val in meta_specs:
+            struct.pack_into("<Q", r1, m_off, p_addr + DRAFT_META_PTR_ADJUST)
+            r1[m_off + DRAFT_META_PICKED_ROUND_OFFSET] = picked_val
+            struct.pack_into("<H", r1, m_off + DRAFT_META_FUTURE_STAR_OFFSET, f_star)
+            struct.pack_into("<I", r1, m_off + DRAFT_META_TAG_OFFSET, tag_val)
+
+        loader = ProspiMemoryLoader()
+        loader._pm = type("DummyPM", (), {"process_id": 6666})()
+
+        def fake_safe_read(addr: int, size: int):
+            for base, buf in ((r1_base, r1), (r2_base, r2), (r3_base, r3)):
+                if base <= addr < base + len(buf):
+                    rel = addr - base
+                    return bytes(buf[rel : min(len(buf), rel + size)])
+            return None
+
+        with (
+            patch.object(
+                loader,
+                "_iter_writable_regions",
+                return_value=[(r1_base, len(r1)), (r2_base, len(r2)), (r3_base, len(r3))],
+            ),
+            patch.object(loader, "_safe_read", side_effect=fake_safe_read),
+        ):
+            pool = loader.load_draft_pool(season_year=2034)
+            # 1. 合併跨區 3 位未指名新秀，自動排除已選的「跨區已選四」與無元資料的「靜態樣板五」
+            self.assertEqual(
+                {p.name for p in pool},
+                {"主區未選一", "主區未選二", "跨區未選三"},
+            )
+            self.assertTrue(all(p.draft_meta_addr != 0 for p in pool))
+            self.assertTrue(all(p.draft_future_star is not None for p in pool))
+
+            # 2. 模擬「跨區未選三」剛被第一輪挑走：本體 team_id 仍維持 57，僅 meta+0x0C 由 0xFF 改為 0x01
+            r1[0x10140 + DRAFT_META_PICKED_ROUND_OFFSET] = 1
+            remaining, removed = loader.sync_draft_pool(pool, season_year=2034)
+            self.assertEqual({p.name for p in remaining}, {"主區未選一", "主區未選二"})
+            self.assertEqual([p.name for p in removed], ["跨區未選三"])
+            self.assertEqual(removed[0].draft_picked_round, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

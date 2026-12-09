@@ -94,11 +94,15 @@ DRAFT_ORIGIN_MAP: dict[int, str] = {
     4: "獨立聯盟",
 }
 
-# 選秀會議遊戲內部元資料表（0xA0-stride，經實機 139/140 名選秀新秀交叉驗證）
+# 選秀會議遊戲內部元資料表（0xA0-stride，經實機 140/140 名選秀新秀與第一輪指名交叉驗證）
 DRAFT_META_PTR_ADJUST = 0x08          # +0x00 <Q: prospect_addr + 0x08
+DRAFT_META_PICKED_ROUND_OFFSET = 0x0C # +0x0C u8: 0xFF=未指名, 1..15=已於第N輪被指名
+DRAFT_META_UNPICKED_VALUE = 0xFF
 DRAFT_META_FUTURE_STAR_OFFSET = 0x18  # +0x18 <H: 遊戲內部未來★ (100..999)
-DRAFT_META_TAG_OFFSET = 0x1C          # +0x1C <I: 固定標記值 5
+DRAFT_META_TAG_OFFSET = 0x1C          # +0x1C <I: 選秀元資料標記值 (實機常見 1 / 5 / 6)
 DRAFT_META_TAG_VALUE = 5
+DRAFT_META_TAG_MIN = 1
+DRAFT_META_TAG_MAX = 10
 DRAFT_META_TOURNAMENT_OFFSET = 0x23   # +0x23 u8: 全國大賽實績代碼 (非0=大賽注目)
 DRAFT_META_INTEREST_OFFSET = 0x26     # +0x26 u8: 球團關注標記 (非0=受球團關注)
 

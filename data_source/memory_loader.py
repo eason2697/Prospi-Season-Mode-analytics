@@ -20,10 +20,14 @@ from core.constants import (
     DEFAULT_SEASON_YEAR,
     DRAFT_META_FUTURE_STAR_OFFSET,
     DRAFT_META_INTEREST_OFFSET,
+    DRAFT_META_PICKED_ROUND_OFFSET,
     DRAFT_META_PTR_ADJUST,
+    DRAFT_META_TAG_MAX,
+    DRAFT_META_TAG_MIN,
     DRAFT_META_TAG_OFFSET,
     DRAFT_META_TAG_VALUE,
     DRAFT_META_TOURNAMENT_OFFSET,
+    DRAFT_META_UNPICKED_VALUE,
     DRAFT_ORIGIN_MAP,
     DRAFT_ORIGIN_OFFSET,
     DRAFT_POOL_TEAM_ID,
@@ -1892,15 +1896,37 @@ class ProspiMemoryLoader:
                 best_key = score
                 best_pool = pool_list
 
-        self._enrich_draft_metadata(best_pool, regions)
+        # 遊戲動態配置 140 名選秀新秀時可能跨堆積區分裂（例如 100 人 + 40 人相距 > 6MB），
+        # 但全部 140 份 0xA0 元資料條目皆指向各自新秀位址 (+0x08)。
+        # 先以主叢集位址為提示對全部候選進行元資料匹配：若命中元資料表，即合併所有跨區真實新秀並剔除已指名者。
+        hint_addr = min((p.address for p in best_pool if p.address != 0), default=None)
+        all_candidates = [p for _, p in raw_hits]
+        matched_meta = self._enrich_draft_metadata(
+            all_candidates,
+            regions,
+            hint_addr=hint_addr,
+        )
+        if matched_meta > 0:
+            merged: dict[tuple[str, int], Player] = {}
+            for p in all_candidates:
+                if p.draft_meta_addr == 0:
+                    continue
+                key = (p.name, p.birth_year)
+                prev = merged.get(key)
+                if prev is None or (prev.draft_picked_round is not None and p.draft_picked_round is None):
+                    merged[key] = p
+            return [p for p in merged.values() if p.draft_picked_round is None]
+
         return best_pool
 
     def _enrich_draft_metadata(
         self,
         prospects: list[Player],
         search_regions: list[tuple[int, int]],
+        *,
+        hint_addr: Optional[int] = None,
     ) -> int:
-        """從選秀會議遊戲內部 0xA0-stride 元資料表補齊每位新秀的遊戲內部未來★ (+0x18)。"""
+        """從選秀會議遊戲內部 0xA0-stride 元資料表補齊未來★ (+0x18)、元資料位址與已指名狀態 (+0x0C)。"""
         addr_map = {
             p.address + DRAFT_META_PTR_ADJUST: p
             for p in prospects
@@ -1909,13 +1935,13 @@ class ProspiMemoryLoader:
         if not addr_map:
             return 0
 
-        min_p_addr = min(p.address for p in prospects if p.address != 0)
+        anchor_addr = hint_addr if hint_addr is not None else min(p.address for p in prospects if p.address != 0)
         ordered_regions = sorted(
             search_regions,
-            key=lambda r: (0 if r[0] <= min_p_addr < r[0] + r[1] else 1, r[0]),
+            key=lambda r: (0 if r[0] <= anchor_addr < r[0] + r[1] else 1, r[0]),
         )
 
-        # 優先掃描選秀池前後 +/- 32MB 範圍，快速命中 0xA0 元資料表
+        # 優先掃描主選秀池前後 +/- 32MB 範圍，快速命中全部 140 份 0xA0 元資料條目
         step_size = max(1, SCAN_CHUNK_SIZE - SCAN_CHUNK_OVERLAP)
         matched = 0
         min_tail = DRAFT_META_INTEREST_OFFSET + 1
@@ -1923,9 +1949,9 @@ class ProspiMemoryLoader:
         for base, size in ordered_regions:
             scan_start = base
             scan_end = base + size
-            if base <= min_p_addr < base + size:
-                scan_start = max(base, (min_p_addr - 0x2000000) & ~0xFFF)
-                scan_end = min(base + size, (min_p_addr + 0x2000000 + 0xFFF) & ~0xFFF)
+            if base <= anchor_addr < base + size:
+                scan_start = max(base, (anchor_addr - 0x2000000) & ~0xFFF)
+                scan_end = min(base + size, (anchor_addr + 0x2000000 + 0xFFF) & ~0xFFF)
             off = scan_start - base
             limit = scan_end - base
             while off < limit and matched < len(addr_map):
@@ -1937,11 +1963,20 @@ class ProspiMemoryLoader:
                     for pos in range(0, buf_len - min_tail, 8):
                         ptr = struct.unpack_from("<Q", buf, pos)[0]
                         target = addr_map.get(ptr)
-                        if target is None or target.draft_future_star is not None:
+                        if target is None or target.draft_meta_addr != 0:
                             continue
                         tag = _u32(buf, pos + DRAFT_META_TAG_OFFSET)
                         f_star = _u16(buf, pos + DRAFT_META_FUTURE_STAR_OFFSET)
-                        if tag == DRAFT_META_TAG_VALUE and 100 <= f_star <= 999:
+                        picked_byte = buf[pos + DRAFT_META_PICKED_ROUND_OFFSET]
+                        if (
+                            DRAFT_META_TAG_MIN <= tag <= DRAFT_META_TAG_MAX
+                            and 100 <= f_star <= 999
+                            and (picked_byte == DRAFT_META_UNPICKED_VALUE or 1 <= picked_byte <= 15)
+                        ):
+                            target.draft_meta_addr = base + off + pos
+                            target.draft_picked_round = (
+                                None if picked_byte == DRAFT_META_UNPICKED_VALUE else picked_byte
+                            )
                             target.draft_future_star = f_star
                             target.draft_attention = bool(
                                 buf[pos + DRAFT_META_TOURNAMENT_OFFSET] != 0
@@ -1965,8 +2000,10 @@ class ProspiMemoryLoader:
     ) -> tuple[list[Player], list[Player]]:
         """輕量即時同步選秀池，自動偵測並剔除已被挑走的新秀。
 
-        1. 優先原地檢查每位新秀原位址是否仍為 team_id=57 且姓名/出生年吻合（< 5ms）。
-        2. 若全數原位址失效（遊戲重新配置陣列），備援重掃當屆選秀池並以同屆交集比對剔除已選新秀；
+        1. 若新秀已鎖定 0xA0 元資料位址 (draft_meta_addr)，優先直接讀取 +0x0C 判斷是否已被指名
+           (0xFF=未指名，1..15=已於第N輪被球團挑走，< 2ms 完成全池同步)。
+        2. 否則原地檢查原位址是否仍為 team_id=57 且姓名/出生年吻合 (< 5ms)。
+        3. 若全數原位址失效（遊戲重新配置陣列），備援重掃當屆選秀池並以同屆交集比對剔除已選新秀；
            若已離開選秀畫面（交集為 0），則保留現有名單避免誤清空。
         """
         if not current_prospects:
@@ -1983,6 +2020,24 @@ class ProspiMemoryLoader:
                 remaining.append(p)
                 continue
             checked_in_place += 1
+
+            # 1. 優先透過 0xA0 元資料 +0x0C 即時偵測選秀會議中的指名狀態
+            if p.draft_meta_addr != 0:
+                mraw = self._safe_read(p.draft_meta_addr, 0x10)
+                if (
+                    mraw
+                    and len(mraw) >= 0x10
+                    and struct.unpack_from("<Q", mraw, 0)[0] == p.address + DRAFT_META_PTR_ADJUST
+                ):
+                    picked_byte = mraw[DRAFT_META_PICKED_ROUND_OFFSET]
+                    if picked_byte == DRAFT_META_UNPICKED_VALUE:
+                        remaining.append(p)
+                    else:
+                        p.draft_picked_round = picked_byte
+                        removed.append(p)
+                    continue
+
+            # 2. 備援：檢查新秀本體位址是否仍維持 team_id=57
             raw = self._safe_read(p.address, 0xA20)
             if (
                 raw

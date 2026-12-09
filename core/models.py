@@ -216,6 +216,8 @@ class Player:
     draft_origin: str = ""  # 0x0A2A: 高中生 / 大學生 / 社會人士 / 獨立聯盟
     draft_future_star: Optional[int] = None  # 選秀會議遊戲內部未來★ (+0x18)
     draft_attention: bool = False  # 選秀會議大賽實績 / 球團關注注目標記 (+0x23 / +0x26)
+    draft_meta_addr: int = 0  # 0xA0 選秀元資料條目位址（+0x0C 為未指名 0xFF / 已指名輪次）
+    draft_picked_round: Optional[int] = None  # 若已於選秀會議中被指名，記錄指名輪次 (1..15)
     squad_flag_raw: int = 0
     pitcher_reg_flag: Optional[int] = None  # 0x139C: 0=一軍先發登錄, 1=一軍後援登錄
     roster_index: int = 0  # 0x13A5: 球團名單順序索引
