@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
-from core.constants import DEFAULT_SEASON_YEAR, GS_GRADES, GS_TO_SCORE, PITCH_NAMES
+from core.constants import DEFAULT_SEASON_YEAR, GS_GRADES, GS_TO_SCORE, PITCH_MAX_POWER, PITCH_NAMES
 
 
 class PlayerCategory(str, Enum):
@@ -32,6 +32,13 @@ class PitchSlot:
     @property
     def name(self) -> str:
         return PITCH_NAMES.get(self.pitch_id, f"球種#{self.pitch_id}")
+
+    @property
+    def power_grade(self) -> str:
+        """將 0..63 球威數值依 8 等分 (power >> 3) 轉換為 G～S 等第。"""
+        if 0 <= self.power <= PITCH_MAX_POWER:
+            return GS_GRADES[self.power >> 3]
+        return "-"
 
     @property
     def control_grade(self) -> str:

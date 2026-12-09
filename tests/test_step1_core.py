@@ -42,6 +42,30 @@ class TestGradeSystem(unittest.TestCase):
         for val, expected in cases:
             self.assertEqual(rating_to_grade(val), expected, f"val={val}")
 
+    def test_pitch_power_grade_boundaries(self) -> None:
+        cases = [
+            (63, "S"),
+            (56, "S"),
+            (55, "A"),
+            (48, "A"),
+            (47, "B"),
+            (40, "B"),
+            (39, "C"),
+            (32, "C"),
+            (31, "D"),
+            (24, "D"),
+            (23, "E"),
+            (16, "E"),
+            (15, "F"),
+            (8, "F"),
+            (7, "G"),
+            (0, "G"),
+            (-1, "-"),
+            (64, "-"),
+        ]
+        for pwr, expected in cases:
+            self.assertEqual(PitchSlot(0, pwr, 4).power_grade, expected, f"pwr={pwr}")
+
     def test_grade_colors_and_format(self) -> None:
         for grade in ("S", "A", "B", "C", "D", "E", "F", "G", "-"):
             self.assertIn(grade, GRADE_COLORS)

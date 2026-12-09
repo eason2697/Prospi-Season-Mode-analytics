@@ -287,10 +287,18 @@ class PlayerDetailPopup(ctk.CTkToplevel):
                 row_f.pack(fill="x", padx=16, pady=2)
                 ctk.CTkLabel(
                     row_f,
-                    text=f"• {slot.name:<10s}  球威: {slot.power:>2d}  (ID:{slot.pitch_id})",
+                    text=f"• {slot.name:<10s}  (ID:{slot.pitch_id:>2d})",
                     anchor="w",
                     text_color=FG_TEXT,
-                ).pack(side="left", padx=(0, 12))
+                    width=165,
+                ).pack(side="left", padx=(0, 8))
+                RankBadge(
+                    row_f,
+                    value=slot.power,
+                    grade=slot.power_grade,
+                    label="球威",
+                    compact=True,
+                ).pack(side="left", padx=(0, 10))
                 RankBadge(
                     row_f,
                     value=slot.control_score,
