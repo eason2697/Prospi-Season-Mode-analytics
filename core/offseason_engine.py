@@ -112,6 +112,7 @@ class ContractEvaluation:
     player: Player
     role_key: str
     age: int
+    years_in_pro: Optional[int]
     salary: int
     prev_salary: int
     est_fair_salary: int
@@ -152,6 +153,7 @@ def evaluate_contracts(
 
     for p in team_players:
         age = p.age(season_year)
+        years_in_pro = p.pro_years(season_year)
         role_key = _player_role_key(p)
         star = p.sort_star
         ceiling = p.growth_ceiling
@@ -186,6 +188,12 @@ def evaluate_contracts(
             or (fip is not None and ip >= 15.0 and fip >= 4.20)
         )
         salary_dropped = p.prev_salary > 0 and sal > 0 and sal < p.prev_salary
+        # 本土新秀入隊前 2 年（含大齡大學／社會人新秀）給予養成保護期，不直接判定為滯留二軍
+        is_recent_domestic_rookie = (
+            not p.is_foreign
+            and years_in_pro is not None
+            and years_in_pro <= 2
+        )
 
         if age > 0 and age <= 29 and is_breakout_perf and sal > 0 and (sal <= 12_000 or sal <= fair * 0.65):
             flag = "UNDERPAID_BREAKOUT"
@@ -209,6 +217,7 @@ def evaluate_contracts(
             reason = "、".join(parts)
         elif (
             not p.is_first_team
+            and not is_recent_domestic_rookie
             and age >= 24
             and star < 300
             and (ceiling is None or ceiling < 64)
@@ -217,26 +226,36 @@ def evaluate_contracts(
             flag = "CUT_CANDIDATE"
             flag_zh = "戰力外候補"
             ceil_txt = f"潛力{ceiling}" if ceiling is not None else "無高潛力"
-            reason = f"{age}歲滯留二軍，★{star} / {ceil_txt}"
+            tenure_txt = f"（入隊第{years_in_pro}年）" if years_in_pro is not None else ""
+            reason = f"{age}歲{tenure_txt}滯留二軍，★{star} / {ceil_txt}"
             cut_savings += sal
         elif star >= 420 or (p.is_first_team and is_breakout_perf):
             flag = "CORE_KEEP"
             flag_zh = "核心續約"
             reason = f"一軍主力核心 (★{star})"
-        elif age > 0 and age <= 24 and (ceiling is not None and ceiling >= 70 or star >= 260):
+        elif (
+            (age > 0 and age <= 24 or is_recent_domestic_rookie)
+            and (ceiling is not None and ceiling >= 70 or star >= 260)
+        ):
             flag = "DEVELOP"
             flag_zh = "重點育成"
-            reason = f"{age}歲新秀培養期"
+            tenure_txt = f"（入隊第{years_in_pro}年）" if years_in_pro is not None else ""
+            reason = f"{age}歲{tenure_txt}新秀培養期" if age > 0 else f"入隊第{years_in_pro}年新秀培養期"
         else:
             flag = "STANDARD"
             flag_zh = "一般續約"
-            reason = "維持現有定位"
+            reason = (
+                f"入隊第{years_in_pro}年新秀觀察期"
+                if is_recent_domestic_rookie
+                else "維持現有定位"
+            )
 
         evals.append(
             ContractEvaluation(
                 player=p,
                 role_key=role_key,
                 age=age,
+                years_in_pro=years_in_pro,
                 salary=sal,
                 prev_salary=p.prev_salary,
                 est_fair_salary=fair,

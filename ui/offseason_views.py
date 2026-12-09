@@ -62,7 +62,7 @@ _RE_METRIC = re.compile(r"(?:wRC\+|FIP|球速|長打)\s*([+-]?\d+(?:\.\d+)?)")
 _RE_GRADE_NUM = re.compile(r"^[SABCDEFG]\s*(\d+)")
 _RE_NUM = re.compile(r"^[~★#P]?([+-]?\d[\d,]*(?:\.\d+)?)")
 
-_ASC_DEFAULT_COLS = frozenset({"squad", "name", "role", "pos", "age", "rank", "rk", "prio"})
+_ASC_DEFAULT_COLS = frozenset({"squad", "name", "role", "pos", "age", "tenure", "rank", "rk", "prio"})
 
 
 def parse_table_sort_key(col_id: str, text: str) -> Optional[Any]:
@@ -97,7 +97,7 @@ def parse_table_sort_key(col_id: str, text: str) -> Optional[Any]:
 
     # 年齡 / 星等 / 順位 / 分數 / 淨升級 / 選秀個別能力等數值欄
     if col_id in {
-        "age", "star", "ceil", "rank", "rk", "score", "urg", "succ", "fit",
+        "age", "tenure", "star", "ceil", "rank", "rk", "score", "urg", "succ", "fit",
         "delta", "headroom", "prio",
         "vel", "sta", "rec", "pitches", "con", "pwr", "spd", "arm", "fld",
     }:
@@ -366,6 +366,7 @@ class TeamManagementView(ctk.CTkFrame):
             ("name", "球員", 118, "w"),
             ("role", "守位", 54, "center"),
             ("age", "年齡", 48, "center"),
+            ("tenure", "年資", 50, "center"),
             ("star", "星等", 60, "e"),
             ("ceil", "潛力", 60, "center"),
             ("sal", "現年俸", 78, "e"),
@@ -533,6 +534,7 @@ class TeamManagementView(ctk.CTkFrame):
                         e.player.name + (" [洋]" if e.player.is_foreign else ""),
                         e.role_key,
                         str(e.age) if e.age > 0 else "-",
+                        f"{e.years_in_pro}年" if e.years_in_pro is not None else "-",
                         e.player.display_star,
                         format_grade_value(e.ceiling) if e.ceiling is not None else "-",
                         format_salary_jp(e.salary),

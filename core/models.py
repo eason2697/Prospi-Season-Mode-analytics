@@ -236,6 +236,12 @@ class Player:
             return 0
         return season_year - self.birth_year
 
+    def pro_years(self, season_year: int = DEFAULT_SEASON_YEAR) -> Optional[int]:
+        """回傳入隊年數（當季入團為第 1 年）；若 entry_year 無效則回傳 None。"""
+        if self.entry_year <= 1900 or self.entry_year > season_year + 2:
+            return None
+        return max(1, season_year - self.entry_year + 1)
+
     @property
     def avg_control(self) -> float:
         if not self.pitch_slots:

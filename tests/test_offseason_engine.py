@@ -82,6 +82,49 @@ class TestOffseasonEngine(unittest.TestCase):
         self.assertEqual(format_salary_jp(54000), "5.40億")
         self.assertEqual(format_salary_jp(700), "700萬")
 
+    def test_contract_older_rookie_tenure_protection(self) -> None:
+        ctx = LeagueContext(woba=0.310, fip=3.50)
+        # 25 歲社會人新秀（入隊第 1 年，二軍低星低潛力）-> 不應判定為滯留二軍/戰力外
+        rookie_y1 = self._make_batter(
+            "社會人新秀", birth_year=2005, entry_year=2030, is_first=False, salary=1000, star=230, ceilings=[55] * 8, pa=10, hr=0, hits=2, bb=0
+        )
+        # 25 歲大齡二年級生（入隊第 2 年，二軍具基本星等）-> 歸類重點育成
+        rookie_y2 = self._make_batter(
+            "大齡二年級", birth_year=2005, entry_year=2029, is_first=False, salary=1200, star=270, ceilings=[60] * 8, pa=15, hr=0, hits=3, bb=1
+        )
+        # 26 歲入隊第 3 年仍滯留二軍 -> 判定為戰力外候補
+        stalled_y3 = self._make_batter(
+            "三年滯留二軍", birth_year=2004, entry_year=2028, is_first=False, salary=800, star=220, ceilings=[55] * 8, pa=10, hr=0, hits=2, bb=0
+        )
+        # 28 歲洋將入隊第 1 年即滯留二軍低表現 -> 不享本土新秀保護期，仍為戰力外候補
+        foreign_bust = self._make_batter(
+            "低迷洋砲", birth_year=2002, entry_year=2030, is_first=False, is_foreign=True, salary=8000, star=250, ceilings=[55] * 8, pa=10, hr=0, hits=1, bb=0
+        )
+
+        report = evaluate_contracts(
+            [rookie_y1, rookie_y2, stalled_y3, foreign_bust],
+            ctx,
+            season_year=2030,
+        )
+        by_name = {e.player.name: e for e in report.evaluations}
+
+        self.assertEqual(by_name["社會人新秀"].years_in_pro, 1)
+        self.assertEqual(by_name["社會人新秀"].flag, "STANDARD")
+        self.assertIn("入隊第1年", by_name["社會人新秀"].reason)
+
+        self.assertEqual(by_name["大齡二年級"].years_in_pro, 2)
+        self.assertEqual(by_name["大齡二年級"].flag, "DEVELOP")
+        self.assertIn("入隊第2年", by_name["大齡二年級"].reason)
+
+        self.assertEqual(by_name["三年滯留二軍"].years_in_pro, 3)
+        self.assertEqual(by_name["三年滯留二軍"].flag, "CUT_CANDIDATE")
+        self.assertIn("入隊第3年", by_name["三年滯留二軍"].reason)
+        self.assertIn("滯留二軍", by_name["三年滯留二軍"].reason)
+
+        self.assertEqual(by_name["低迷洋砲"].years_in_pro, 1)
+        self.assertEqual(by_name["低迷洋砲"].flag, "CUT_CANDIDATE")
+        self.assertEqual(report.cut_count, 2)
+
     def test_draft_board_urgent_fit_detection(self) -> None:
         # 3B 主力 35 歲、無 <=24 歲接班人 -> 應判定 3B 為 Urgent Gap
         old_3b = self._make_batter("老三壘", pos="3B", birth_year=1995, star=360)
