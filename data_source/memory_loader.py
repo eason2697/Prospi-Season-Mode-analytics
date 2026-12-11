@@ -17,7 +17,14 @@ from typing import Iterable, Optional
 
 from core.classifier import classify_player
 from core.constants import (
+    ABIL_BYTES,
+    ABIL_GRADED_BIT3,
+    ABIL_KNOWN,
+    ABIL_LEVELS,
     ACTUAL_STAR_OFFSET,
+    BATTING_STYLE_RAW_MAP,
+    BATTING_STYLE_UNKNOWN,
+    BLUE_TRAIT_BIT_RULES,
     DEFAULT_SEASON_YEAR,
     DRAFT_META_FUTURE_STAR_OFFSET,
     DRAFT_META_INTEREST_OFFSET,
@@ -40,6 +47,7 @@ from core.constants import (
     GROWTH_CURVE_MAP,
     GROWTH_DENOM,
     GROWTH_OFFSET,
+    GROWTH_THRESHOLD_SIG_OFFSET,
     GROWTH_THRESHOLDS,
     GS_GRADES,
     HOT_REGION_END,
@@ -85,11 +93,13 @@ from core.constants import (
     TEAM_PITCHER_SLOT_TABLE_OFFSET,
 )
 from core.models import BatterStats, PitcherStats, PitchSlot, Player
+from core.sabermetrics import compute_player_overall
 
 MEM_COMMIT = 0x1000
+MEM_PRIVATE = 0x20000
 PAGE_NOACCESS = 0x01
 PAGE_GUARD = 0x100
-WRITABLE_PROTECTS = frozenset({0x04, 0x08, 0x40, 0x80})  # RW, WC, ERW, EWC
+WRITABLE_PROTECTS = frozenset({0x04, 0x08})  # RW, WC (排除 0x40/0x80 可執行區段，避開 Denuvo .xcode)
 PRIMARY_HEAP_START = 0x100000000
 PRIMARY_HEAP_END = 0x170000000
 POOL_ADDR_GAP = 0x2000000  # 基底位址相隔超過 32MB 視為獨立候選資料庫 Pool
@@ -183,6 +193,57 @@ def _extract_red_traits(raw: bytes) -> list[str]:
     return traits
 
 
+def _extract_blue_traits(raw: bytes) -> list[str]:
+    """依 2026 版 14 bytes (28 nibbles) 規則解析正面青特（等級型 0..10 + 變體型 11..27）。"""
+    nibbles = _extract_ability_nibbles(raw)[: ABIL_BYTES * 2]
+    traits: list[str] = []
+    seen: set[str] = set()
+
+    def _add(label: str) -> None:
+        if label and label not in seen:
+            seen.add(label)
+            traits.append(label)
+
+    # 等級型青特 (nibble 0..10): low 3 bits in 1..3 => C/B/A；bit3 == 1 => ABIL_GRADED_BIT3
+    for idx in range(min(11, len(nibbles))):
+        val = nibbles[idx]
+        grade = val & 0x07
+        bit3 = (val >> 3) & 1
+        if grade in (1, 2, 3):
+            base_name = ABIL_KNOWN.get(idx, "")
+            if base_name:
+                _add(f"{base_name}{ABIL_LEVELS[grade]}")
+        if bit3 == 1 and grade in (0, 1, 2, 3):
+            _add(ABIL_GRADED_BIT3.get(idx, ""))
+
+    # 變體型正面青特 (nibble 11..27)
+    for idx, bit, label in BLUE_TRAIT_BIT_RULES:
+        if idx < len(nibbles) and (nibbles[idx] & (1 << bit)) != 0:
+            _add(label)
+
+    return traits
+
+
+def _extract_pitch_traits(raw: bytes) -> tuple[int, int, int]:
+    """解析 P+0x28 DWORD bits 22..30 的 3 項投球特性等級 (各 3-bit)。"""
+    if len(raw) < 0x2C:
+        return (0, 0, 0)
+    def_dword = _u32(raw, 0x28)
+    return (
+        (def_dword >> 22) & 0x07,
+        (def_dword >> 25) & 0x07,
+        (def_dword >> 28) & 0x07,
+    )
+
+
+def _extract_batting_style(raw: bytes) -> int:
+    """解析野手彈道風格索引 (0x2C bit7 + 0x2D bits 0..1)。"""
+    if len(raw) < 0x2E:
+        return BATTING_STYLE_UNKNOWN
+    key = ((raw[0x2C] & 0x80) != 0, raw[0x2D] & 0x03)
+    return BATTING_STYLE_RAW_MAP.get(key, BATTING_STYLE_UNKNOWN)
+
+
 def _is_valid_name(name: str) -> bool:
     """過濾系統字串與符號雜訊，接受日文/CJK 或合法洋將姓名。"""
     if not (2 <= len(name) <= 20):
@@ -236,8 +297,24 @@ def _exp_to_growth_stat(val: int) -> int:
     return 0
 
 
-def parse_growth_ceilings(growth_raw: Optional[bytes]) -> list[int]:
-    """解析 address + 0xB014 + 0x40 的 <10i 前 8 個經驗值並換算為 0..99。"""
+def is_valid_growth_signature(sig_raw: Optional[bytes]) -> bool:
+    """驗證 address + 0xB014 + 0x118 (32 bytes) 是否吻合遊戲原生固定經驗值門檻陣列。"""
+    if not sig_raw or len(sig_raw) < 32:
+        return False
+    return struct.unpack_from("<8i", sig_raw, 0) == GROWTH_THRESHOLDS
+
+
+def parse_growth_ceilings(
+    growth_raw: Optional[bytes],
+    threshold_sig_raw: Optional[bytes] = None,
+) -> list[int]:
+    """解析 address + 0xB014 + 0x40 的 <10i 前 8 個經驗值並換算為 0..99。
+
+    若提供 threshold_sig_raw (address + 0xB014 + 0x118, 32 bytes)，須完全吻合
+    GROWTH_THRESHOLDS 才認定具備有效成長結構，否則安全回傳空串列。
+    """
+    if threshold_sig_raw is not None and not is_valid_growth_signature(threshold_sig_raw):
+        return []
     if not growth_raw or len(growth_raw) < 40:
         return []
     raw_vals = struct.unpack_from("<10i", growth_raw, 0)[:8]
@@ -280,33 +357,42 @@ def _estimate_star(
     fielding: dict[str, int],
     recovery: int = 50,
     red_trait_count: int = 0,
+    *,
+    catcher_lead: str = "E",
+    pitcher_defense: int = 0,
+    pitch_traits: tuple[int, int, int] = (0, 0, 0),
+    batting_style: int = 0,
+    raw_abil: Optional[bytes] = None,
+    blue_traits: Optional[list[str]] = None,
+    red_traits: Optional[list[str]] = None,
 ) -> int:
-    """估算星等 (70..650)，對齊《職棒野球魂 2026》實機回歸與選秀錨點尺度。"""
-    if main_position == "P":
-        sum_pwr = sum(p.power for p in pitch_slots)
-        sum_ctl = sum(p.control for p in pitch_slots)
-        vel_pts = max(0.0, (velocity - 130) * 1.85)
-        sta_pts = stamina * 0.65
-        rec_pts = recovery * 0.85
-        arsenal_pts = min(sum_pwr, 260) * 0.52 + min(sum_ctl, 30) * 3.2
-        est = int(round(68 + vel_pts + sta_pts + rec_pts + arsenal_pts - red_trait_count * 10.0))
-    else:
-        avg_con = (contact_r + contact_l) / 2.0
-        best_fld = max(fielding.values(), default=20)
-        est = int(
-            round(
-                -155.0
-                + avg_con * 1.85
-                + power * 2.45
-                + speed * 0.72
-                + arm * 0.80
-                + throwing * 0.58
-                + catching * 0.55
-                + best_fld * 1.38
-                - red_trait_count * 4.0
-            )
-        )
-    return max(70, min(650, est))
+    """以 2026 版原生總評公式 (compute_player_overall) 計算預估星等 (0..999)。"""
+    eff_red = list(red_traits) if red_traits is not None else (["unknown"] * max(0, red_trait_count))
+    tmp = Player(
+        name="",
+        team_id=0,
+        main_position=main_position,
+        velocity=velocity,
+        stamina=stamina,
+        recovery=recovery,
+        pitch_slots=pitch_slots,
+        contact_r=contact_r,
+        contact_l=contact_l,
+        power=power,
+        speed=speed,
+        arm=arm,
+        throwing=throwing,
+        catching=catching,
+        catcher_lead=catcher_lead,
+        fielding=fielding,
+        red_traits=eff_red,
+        blue_traits=list(blue_traits) if blue_traits is not None else [],
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
+    )
+    return compute_player_overall(tmp, raw_abil=raw_abil)
 
 
 def _pick_actual_star(raw: bytes, _estimated_star: int = 0) -> Optional[int]:
@@ -409,8 +495,11 @@ def parse_player_record(
     throwing = raw[0x25]
     catching = raw[0x26]
 
-    # 球速 / 體力 0x29 (<H)、回復力 0x27 與 投手適性 SP/MR/CL 0x2A (<H 3-bit x 3)
+    # 球速 / 體力 0x29 (<H)、回復力 0x27、投手守備 0x28、投球特性 0x28[22..30] 與 投手適性 SP/MR/CL 0x2A
     recovery = raw[0x27]
+    pitcher_defense = raw[0x28]
+    pitch_traits = _extract_pitch_traits(raw)
+    batting_style = _extract_batting_style(raw)
     vel_sta = _u16(raw, 0x29)
     velocity = (vel_sta & 0x7F) + 80
     stamina = (vel_sta >> 7) & 0x7F
@@ -439,7 +528,7 @@ def parse_player_record(
             and pwr <= PITCH_MAX_POWER
             and ctl <= PITCH_MAX_CONTROL
         ):
-            pitch_slots.append(PitchSlot(pitch_id=pid, power=pwr, control=ctl))
+            pitch_slots.append(PitchSlot(pitch_id=pid, power=pwr, control=ctl, slot_index=idx))
 
     # 基本資料 0xA14..0xA30
     is_foreign = bool(raw[0xA14] & 0x10)
@@ -460,7 +549,9 @@ def parse_player_record(
         is_first_team = raw[0xA17] == 1
 
     # 估算與實際星等
+    raw_abil = bytes(raw[0x08 : 0x08 + ABIL_BYTES])
     red_traits = _extract_red_traits(raw)
+    blue_traits = _extract_blue_traits(raw)
     estimated_star = _estimate_star(
         main_position=main_position,
         velocity=velocity,
@@ -476,6 +567,13 @@ def parse_player_record(
         fielding=fielding,
         recovery=recovery,
         red_trait_count=len(red_traits),
+        catcher_lead=catcher_lead,
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
+        blue_traits=blue_traits,
+        red_traits=red_traits,
     )
     actual_star = _pick_actual_star(raw, estimated_star)
 
@@ -564,6 +662,7 @@ def parse_player_record(
         growth_curve_id=growth_curve_id,
         growth_curve=growth_curve,
         red_traits=red_traits,
+        blue_traits=blue_traits,
         pitcher_stats=pitcher_stats,
         batter_stats=batter_stats,
         address=address,
@@ -573,6 +672,10 @@ def parse_player_record(
         pitcher_reg_flag=raw[0x139C] if (first_flag == 1 and raw[0x139C] in (0, 1)) else None,
         roster_index=raw[0x13A5],
         pitcher_aptitude=pitcher_aptitude,
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
     )
     classify_player(player)
     return player
@@ -605,6 +708,9 @@ def parse_draft_record(
     catching = raw[0x26]
 
     recovery = raw[0x27]
+    pitcher_defense = raw[0x28]
+    pitch_traits = _extract_pitch_traits(raw)
+    batting_style = _extract_batting_style(raw)
     vel_sta = _u16(raw, 0x29)
     velocity = (vel_sta & 0x7F) + 80
     stamina = (vel_sta >> 7) & 0x7F
@@ -627,7 +733,7 @@ def parse_draft_record(
         pwr = raw[base + 1] & 0x3F
         ctl = raw[base + 2] & 0x07
         if pid != PITCH_EMPTY_ID and pid <= PITCH_MAX_ID and pwr > 0:
-            pitch_slots.append(PitchSlot(pitch_id=pid, power=pwr, control=ctl))
+            pitch_slots.append(PitchSlot(pitch_id=pid, power=pwr, control=ctl, slot_index=idx))
 
     is_foreign = bool(raw[0xA14] & 0x10)
     hand_byte = raw[0xA1F]
@@ -637,7 +743,9 @@ def parse_draft_record(
     pos_code = (_u16(raw, 0xA30) >> 3) & 0x0F
     main_position = POSITION_MAP.get(pos_code, "P" if pos_code == 0 else "RF")
 
+    raw_abil = bytes(raw[0x08 : 0x08 + ABIL_BYTES])
     red_traits = _extract_red_traits(raw)
+    blue_traits = _extract_blue_traits(raw)
     estimated_star = _estimate_star(
         main_position=main_position,
         velocity=velocity,
@@ -653,6 +761,13 @@ def parse_draft_record(
         fielding=fielding,
         recovery=recovery,
         red_trait_count=len(red_traits),
+        catcher_lead=catcher_lead,
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
+        blue_traits=blue_traits,
+        red_traits=red_traits,
     )
 
     growth_curve_id, growth_curve = parse_growth_curve(raw)
@@ -685,10 +800,15 @@ def parse_draft_record(
         growth_curve_id=growth_curve_id,
         growth_curve=growth_curve,
         red_traits=red_traits,
+        blue_traits=blue_traits,
         address=address,
         player_uid=_u32(raw, PLAYER_UID_OFFSET),
         draft_origin=DRAFT_ORIGIN_MAP.get(raw[DRAFT_ORIGIN_OFFSET], ""),
         pitcher_aptitude=pitcher_aptitude,
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
     )
     classify_player(player)
     return player
@@ -724,6 +844,9 @@ def parse_foreign_scout_record(
     catching = raw[0x26]
 
     recovery = raw[0x27]
+    pitcher_defense = raw[0x28]
+    pitch_traits = _extract_pitch_traits(raw)
+    batting_style = _extract_batting_style(raw)
     vel_sta = _u16(raw, 0x29)
     velocity = (vel_sta & 0x7F) + 80
     stamina = (vel_sta >> 7) & 0x7F
@@ -745,7 +868,7 @@ def parse_foreign_scout_record(
         pwr = raw[base + 1] & 0x3F
         ctl = raw[base + 2] & 0x07
         if pid != PITCH_EMPTY_ID and pid <= PITCH_MAX_ID and pwr > 0:
-            pitch_slots.append(PitchSlot(pitch_id=pid, power=pwr, control=ctl))
+            pitch_slots.append(PitchSlot(pitch_id=pid, power=pwr, control=ctl, slot_index=idx))
 
     hand_byte = raw[0xA1F]
     throws_left = bool(hand_byte & 0x01)
@@ -754,6 +877,9 @@ def parse_foreign_scout_record(
     pos_code = (_u16(raw, 0xA30) >> 3) & 0x0F
     main_position = POSITION_MAP.get(pos_code, "P" if pos_code == 0 else "RF")
 
+    raw_abil = bytes(raw[0x08 : 0x08 + ABIL_BYTES])
+    red_traits = _extract_red_traits(raw)
+    blue_traits = _extract_blue_traits(raw)
     estimated_star = _estimate_star(
         main_position=main_position,
         velocity=velocity,
@@ -767,6 +893,15 @@ def parse_foreign_scout_record(
         throwing=throwing,
         catching=catching,
         fielding=fielding,
+        recovery=recovery,
+        red_trait_count=len(red_traits),
+        catcher_lead=catcher_lead,
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
+        blue_traits=blue_traits,
+        red_traits=red_traits,
     )
     actual_star = _pick_actual_star(raw, estimated_star) if len(raw) >= PLAYER_READ else None
     salary = _u32(raw, PLAYER_SALARY_OFFSET) if len(raw) >= PLAYER_SALARY_OFFSET + 4 else 0
@@ -801,11 +936,16 @@ def parse_foreign_scout_record(
         growth_ceilings=parse_growth_ceilings(growth_raw),
         growth_curve_id=growth_curve_id,
         growth_curve=growth_curve,
-        red_traits=_extract_red_traits(raw),
+        red_traits=red_traits,
+        blue_traits=blue_traits,
         address=address,
         player_uid=_u32(raw, PLAYER_UID_OFFSET),
         pitcher_aptitude=pitcher_aptitude,
         market_type="FOREIGN_SCOUT",
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
     )
     classify_player(player)
     return player
@@ -862,8 +1002,11 @@ def parse_market_record(
     throwing = raw[0x25]
     catching = raw[0x26]
 
-    # 回復力 0x27、球速/體力 0x29、投手適性 0x2A、捕手引導 0x2C（永遠完整讀取）
+    # 回復力 0x27、投手守備 0x28、投球特性 0x28[22..30]、球速/體力 0x29、投手適性 0x2A、捕手引導 0x2C（永遠完整讀取）
     recovery = raw[0x27]
+    pitcher_defense = raw[0x28]
+    pitch_traits = _extract_pitch_traits(raw)
+    batting_style = _extract_batting_style(raw)
     vel_sta = _u16(raw, 0x29)
     velocity = (vel_sta & 0x7F) + 80
     stamina = (vel_sta >> 7) & 0x7F
@@ -891,7 +1034,7 @@ def parse_market_record(
             and pwr <= PITCH_MAX_POWER
             and ctl <= PITCH_MAX_CONTROL
         ):
-            pitch_slots.append(PitchSlot(pitch_id=pid, power=pwr, control=ctl))
+            pitch_slots.append(PitchSlot(pitch_id=pid, power=pwr, control=ctl, slot_index=idx))
 
     is_foreign = bool(raw[0xA14] & 0x10)
     hand_byte = raw[0xA1F]
@@ -907,6 +1050,9 @@ def parse_market_record(
     if market_type != "OVERSEAS_RETURN" and 0 <= team_id <= 11:
         origin_team_id = team_id
 
+    raw_abil = bytes(raw[0x08 : 0x08 + ABIL_BYTES])
+    red_traits = _extract_red_traits(raw)
+    blue_traits = _extract_blue_traits(raw)
     estimated_star = _estimate_star(
         main_position=main_position,
         velocity=velocity,
@@ -920,6 +1066,15 @@ def parse_market_record(
         throwing=throwing,
         catching=catching,
         fielding=fielding,
+        recovery=recovery,
+        red_trait_count=len(red_traits),
+        catcher_lead=catcher_lead,
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
+        blue_traits=blue_traits,
+        red_traits=red_traits,
     )
     actual_star = _pick_actual_star(raw, estimated_star)
 
@@ -1006,7 +1161,8 @@ def parse_market_record(
         growth_ceilings=parse_growth_ceilings(growth_raw),
         growth_curve_id=growth_curve_id,
         growth_curve=growth_curve,
-        red_traits=_extract_red_traits(raw),
+        red_traits=red_traits,
+        blue_traits=blue_traits,
         pitcher_stats=pitcher_stats,
         batter_stats=batter_stats,
         address=address,
@@ -1015,6 +1171,10 @@ def parse_market_record(
         market_type=market_type,
         market_status_raw=mtype_code,
         origin_team_id=origin_team_id,
+        pitcher_defense=pitcher_defense,
+        pitch_traits=pitch_traits,
+        batting_style=batting_style,
+        raw_abil=raw_abil,
     )
     classify_player(player)
     return player
@@ -1211,6 +1371,7 @@ class ProspiMemoryLoader:
             protect = mbi.Protect
             if (
                 mbi.State == MEM_COMMIT
+                and mbi.Type == MEM_PRIVATE
                 and (protect & 0xFF) in WRITABLE_PROTECTS
                 and not (protect & (PAGE_GUARD | PAGE_NOACCESS))
                 and size >= PLAYER_READ
@@ -1225,6 +1386,13 @@ class ProspiMemoryLoader:
             return self._pm.read_bytes(address, size)
         except Exception:
             return None
+
+    def _read_growth_raw(self, addr: int) -> Optional[bytes]:
+        """先驗證 addr + 0xB014 + 0x118 固定門檻簽章，吻合才讀取成長經驗值區段。"""
+        sig_raw = self._safe_read(addr + GROWTH_THRESHOLD_SIG_OFFSET, 32)
+        if not is_valid_growth_signature(sig_raw):
+            return None
+        return self._safe_read(addr + GROWTH_OFFSET, 40)
 
     def _is_same_team_at(self, addr: int, team_id: int) -> bool:
         raw = self._safe_read(addr, 0xA1A)
@@ -1274,7 +1442,7 @@ class ProspiMemoryLoader:
                         PLAYER_READ,
                     )
                 continue
-            growth_raw = self._safe_read(addr + GROWTH_OFFSET, 40)
+            growth_raw = self._read_growth_raw(addr)
             try:
                 player = parse_player_record(raw, address=addr, growth_raw=growth_raw)
             except Exception as exc:
@@ -1905,7 +2073,7 @@ class ProspiMemoryLoader:
                             continue
                         addr = base + off + rec_s
                         rec = buf[rec_s : rec_s + PLAYER_READ]
-                        graw = self._safe_read(addr + GROWTH_OFFSET, 40)
+                        graw = self._read_growth_raw(addr)
                         p = parse_draft_record(rec, address=addr, growth_raw=graw)
                         if p is not None:
                             raw_hits.append((addr, p))
@@ -2218,7 +2386,7 @@ class ProspiMemoryLoader:
                 raw = self._safe_read(addr, MARKET_POOL_STRIDE)
                 if not raw or len(raw) < MARKET_POOL_STRIDE:
                     continue
-                graw = self._safe_read(addr + GROWTH_OFFSET, 40)
+                graw = self._read_growth_raw(addr)
                 p = parse_market_record(raw, address=addr, growth_raw=graw)
                 if p is None:
                     continue
@@ -2412,7 +2580,7 @@ class ProspiMemoryLoader:
                             if rec_s + PLAYER_READ > buf_len:
                                 continue
                             rec = buf[rec_s : rec_s + PLAYER_READ]
-                            graw = self._safe_read(addr + GROWTH_OFFSET, 40)
+                            graw = self._read_growth_raw(addr)
                         p = parse_foreign_scout_record(rec, address=addr, growth_raw=graw)
                         if p is not None:
                             raw_hits.append((addr, is_compact, p))

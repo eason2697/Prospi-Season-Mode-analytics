@@ -5,11 +5,12 @@ from __future__ import annotations
 import unittest
 
 from core.constants import FIP_CONSTANT
-from core.models import BatterStats, PitcherStats, Player, PlayerCategory
+from core.models import BatterStats, PitcherStats, PitchSlot, Player, PlayerCategory
 from core.sabermetrics import (
     compute_batter_metrics,
     compute_league_context,
     compute_pitcher_metrics,
+    compute_player_overall,
 )
 
 
@@ -256,6 +257,164 @@ class TestSabermetrics(unittest.TestCase):
         )  # AB=45, BABIP=6/35=0.171
         m_small = compute_batter_metrics(small_pa, league_woba=0.320)
         self.assertNotIn("衰運", m_small.tags)
+
+    def test_compute_player_overall_matches_player_rs(self) -> None:
+        """驗證 2026 版原生總評計算器與 player.rs 的純投手、純野手、二刀流及哥吉拉實機邏輯一致。"""
+        # 1. 純野手 (捕手，含捕手引導加成 + 廣角打法 + 威壓感 + 負數截斷除法三振 -30/4 = -7)
+        abil_batter = bytearray(14)
+        # a[6] = 0x06 (n12: 威壓感[野手] bit1=0x02 -> v=2 -> +100/4=25; 廣角打法 bit2=0x04 -> signed_bits=+1 -> +100/4=25)
+        # n13: 三振 bit1 -> a[6] |= 0x20 -> signed_bits(a[6],4,2) = -2 -> Wait: bit5 = 1, bit4 = 0 => 0b10 = -2 -> 0;
+        # bit4=1, bit5=1 => 0b11 = -1 -> special_raw(0x15, -1) = -30 -> trunc_div(-30, 4) = -7
+        abil_batter[6] = 0x02 | 0x04 | 0x30
+        catcher = Player(
+            name="測試 捕手",
+            team_id=0,
+            main_position="C",
+            contact_r=80,
+            contact_l=75,
+            power=85,
+            speed=60,
+            arm=82,
+            throwing=78,
+            catching=80,
+            recovery=65,
+            catcher_lead="A",  # idx=6 -> call_bonus=17
+            fielding={"C": 80, "1B": 40, "2B": 0, "3B": 0, "SS": 0, "LF": 0, "CF": 0, "RF": 0},
+            batting_style=2,  # != 1 -> +3
+        )
+        # 手算對照 player.rs:
+        # common = rating(65)*40/100 = 60*40/100 = 24
+        # cr=83, cl=75, power=92, speed=53, arm=86, throw=79, catch=83
+        # field_sum = rating(80) + rating(40)/10 = 83 + 30/10 = 86
+        # fielder = (75+83)*140/200 (=110) + 92*160/100 (=147) + 53*50/100 (=26)
+        #         + 86*50/100 (=43) + 79*40/100 (=31) + 83*40/100 (=33) + 86*40/100 (=34) = 424
+        # catcher_fit=80 -> catcher_mul=4, call_bonus=17 -> (86/3)*80/100 (=28*80/100=22) + 17*4 (=68) = +90 -> 514
+        # batting_style != 1 -> +3 -> 517
+        # specials: 0x0f (v=2 -> 100/4=25) + 0x12 (v=1 -> 100/4=25) + 0x15 (v=-1 -> -30/4=-7) = +43 -> 560
+        # total = 24 + 560 = 584
+        ov_catcher = compute_player_overall(catcher, raw_abil=bytes(abil_batter))
+        self.assertEqual(ov_catcher, 584)
+
+        # 2. 哥吉拉 (id == 0x40, a[13] bit7 = 0x80) 對總評貢獻必須為 0
+        abil_godzilla = bytearray(abil_batter)
+        abil_godzilla[13] |= 0x80
+        self.assertEqual(
+            compute_player_overall(catcher, raw_abil=bytes(abil_godzilla)),
+            ov_catcher,
+        )
+        # 離線模式 (raw_abil=None) 加入「哥吉拉」也不影響總評
+        catcher_offline = Player(
+            name="測試 捕手離線",
+            team_id=0,
+            main_position="C",
+            contact_r=80,
+            contact_l=75,
+            power=85,
+            speed=60,
+            arm=82,
+            throwing=78,
+            catching=80,
+            recovery=65,
+            catcher_lead="A",
+            fielding={"C": 80, "1B": 40, "2B": 0, "3B": 0, "SS": 0, "LF": 0, "CF": 0, "RF": 0},
+            batting_style=2,
+            blue_traits=["廣角打法"],
+            red_traits=["strikeout"],
+        )
+        ov_off_base = compute_player_overall(catcher_offline, raw_abil=None)
+        catcher_offline.blue_traits.append("哥吉拉")
+        self.assertEqual(compute_player_overall(catcher_offline, raw_abil=None), ov_off_base)
+
+        # 3. 純投手（驗證 slot.power >> 3 與 slot.power & 7 拆分、slot 5 1.5x、pitch_traits 與負數截斷除法）
+        # a[10] = 0x03 (n20: 四壞球 bit0+bit1 -> signed_bits(0x03,0,2)=-1 -> special_raw(0x2a)=-25 -> int(-25/4)=-6)
+        abil_pitcher = bytearray(14)
+        abil_pitcher[10] = 0x03
+        pitcher = Player(
+            name="測試 投手",
+            team_id=1,
+            main_position="P",
+            velocity=155,
+            stamina=70,
+            recovery=60,
+            contact_r=20,
+            contact_l=20,
+            power=20,
+            speed=50,
+            arm=70,
+            throwing=65,
+            catching=60,
+            fielding={"C": 0, "1B": 0, "2B": 0, "3B": 0, "SS": 0, "LF": 0, "CF": 0, "RF": 0},
+            pitcher_defense=60,
+            pitch_traits=(7, 4, 2),  # 4 + 2 + 1 = 7
+            pitch_slots=[
+                # slot 5: 直球 (id=0), power_lv=6, move=0 -> pw=48, control=6 -> 60*150/100 + 12 = 102
+                PitchSlot(pitch_id=0, power=(6 << 3) | 0, control=6, slot_index=5),
+                # slot 0: 滑球 (id=4), power_lv=5, move=5 -> pw=45, control=5 -> 30 + 18 + 9 = 57
+                PitchSlot(pitch_id=4, power=(5 << 3) | 5, control=5, slot_index=0),
+                # slot 2: 指叉球 (id=14), power_lv=5, move=4 -> pw=44, control=4 -> 30 + 12 + 6 = 48
+                PitchSlot(pitch_id=14, power=(5 << 3) | 4, control=4, slot_index=2),
+            ],
+        )
+        # 手算對照 player.rs:
+        # common = rating(60)*40/100 = 53*40/100 = 21
+        # speed_rating(155) = 91; traits = 7; stamina = rating(70)*50/100 = 67*50/100 = 33; def = rating(60)*30/100 = 15
+        # pitcher_base = 91 + 7 + 33 + 15 = 146
+        # pitch_total = 102 + 57 + 48 = 207
+        # pitcher = 146 + 207 - 4 + (-6) = 343
+        # throw=60*20/100=12, catch=53*20/100=10, arm=67*20/100=13 -> +35
+        # overall = 21 + 343 + 35 = 399
+        self.assertEqual(compute_player_overall(pitcher, raw_abil=bytes(abil_pitcher)), 399)
+
+        # 4. 二刀流球員（best_field >= 20 且 batting_sum >= 150 觸發混合加權公式）
+        two_way = Player(
+            name="測試 二刀流",
+            team_id=11,
+            main_position="P",
+            velocity=160,
+            stamina=80,
+            recovery=70,
+            contact_r=82,
+            contact_l=78,
+            power=95,
+            speed=85,
+            arm=88,
+            throwing=80,
+            catching=68,
+            fielding={"C": 0, "1B": 35, "2B": 0, "3B": 0, "SS": 0, "LF": 55, "CF": 40, "RF": 65},
+            pitcher_defense=65,
+            pitch_traits=(6, 5, 4),
+            batting_style=5,
+            pitch_slots=[
+                PitchSlot(pitch_id=0, power=(7 << 3) | 0, control=6, slot_index=5),
+                PitchSlot(pitch_id=4, power=(6 << 3) | 6, control=5, slot_index=0),
+                PitchSlot(pitch_id=14, power=(6 << 3) | 5, control=5, slot_index=2),
+            ],
+        )
+        ov_two_way = compute_player_overall(two_way, raw_abil=bytes(14))
+        # 純投版本（把打擊壓低使 batting_sum < 150）應顯著低於二刀流混合加權總評
+        pitcher_only = Player(
+            name="測試 純投對照",
+            team_id=11,
+            main_position="P",
+            velocity=160,
+            stamina=80,
+            recovery=70,
+            contact_r=20,
+            contact_l=20,
+            power=20,
+            speed=85,
+            arm=88,
+            throwing=80,
+            catching=68,
+            fielding={"C": 0, "1B": 0, "2B": 0, "3B": 0, "SS": 0, "LF": 0, "CF": 0, "RF": 0},
+            pitcher_defense=65,
+            pitch_traits=(6, 5, 4),
+            batting_style=5,
+            pitch_slots=two_way.pitch_slots,
+        )
+        ov_pitcher_only = compute_player_overall(pitcher_only, raw_abil=bytes(14))
+        self.assertGreater(ov_two_way, ov_pitcher_only)
+        self.assertTrue(0 <= ov_two_way <= 999)
 
 
 if __name__ == "__main__":

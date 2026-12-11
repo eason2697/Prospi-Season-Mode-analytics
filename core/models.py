@@ -28,6 +28,7 @@ class PitchSlot:
     pitch_id: int
     power: int
     control: int
+    slot_index: Optional[int] = None
 
     @property
     def name(self) -> str:
@@ -242,6 +243,10 @@ class Player:
     market_status_raw: int = 0  # 0x30E0 原始市場狀態碼 (1=國內FA, 2/3=自由契約, 4=旅外歸國)
     origin_team_id: Optional[int] = None  # 原所屬 NPB 球團 ID (0..11; 旅外歸國為 None)
     fa_rank: str = ""  # A / B / C / ""
+    pitcher_defense: int = 0  # 0x28: 投手守備適性
+    pitch_traits: tuple[int, int, int] = (0, 0, 0)  # P+0x28 DWORD bits 22..30 (3-bit x 3)
+    batting_style: int = 0  # 彈道風格索引 (0..6, 0xFF=未知)
+    raw_abil: Optional[bytes] = None  # 0x08..0x15 原始 14 bytes 特能資料
 
     def age(self, season_year: int = DEFAULT_SEASON_YEAR) -> int:
         if self.birth_year <= 1900 or self.birth_year > season_year:

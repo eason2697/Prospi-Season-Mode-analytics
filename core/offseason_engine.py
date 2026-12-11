@@ -21,7 +21,11 @@ from core.constants import (
 )
 from core.depth_chart import PITCHER_ROLES_ORDER, PositionDepth, build_team_depth_chart
 from core.models import LeagueContext, PitcherRole, Player, PlayerCategory
-from core.sabermetrics import compute_batter_metrics, compute_pitcher_metrics
+from core.sabermetrics import (
+    compute_batter_metrics,
+    compute_pitcher_metrics,
+    compute_player_overall,
+)
 
 DEFAULT_BUDGET_CAP = 450_000  # 預設團隊薪資預算上限：45 億日圓（單位：万円）
 
@@ -333,40 +337,10 @@ class DraftProspectFit:
 
 
 def compute_draft_true_star(player: Player) -> int:
-    """以未加密真實能力值校準至《職棒野球魂 2026》實機選秀星等尺度（約 130..340）。
-
-    經實機 402 名野手 OLS 回歸與 4 名選秀投手錨點（横須賀<=250 / 香取180~220 / 西田270~340 / 寺山260~360）校準：
-    - 投手大幅降低純球速灌水權重，改以球種總球威、總控球、回復力與紅特扣分為核心。
-    - 野手採 402 名實機野手回歸權重（MAE ~23★）。
-    """
+    """回傳球員真實星等：優先採實機 actual_star，否則以 2026 版原生總評公式計算。"""
     if player.actual_star is not None:
         return player.actual_star
-    if player.main_position == "P":
-        sum_pwr = sum(s.power for s in player.pitch_slots)
-        sum_ctl = sum(s.control for s in player.pitch_slots)
-        vel_pts = max(0.0, (player.velocity - 130) * 1.85)
-        sta_pts = player.stamina * 0.65
-        rec_pts = player.recovery * 0.85
-        arsenal_pts = min(sum_pwr, 260) * 0.52 + min(sum_ctl, 30) * 3.2
-        red_pen = len(player.red_traits) * 10.0
-        est = int(round(68 + vel_pts + sta_pts + rec_pts + arsenal_pts - red_pen))
-    else:
-        avg_con = (player.contact_r + player.contact_l) / 2.0
-        best_fld = max(player.fielding.values(), default=20)
-        est = int(
-            round(
-                -155.0
-                + avg_con * 1.85
-                + player.power * 2.45
-                + player.speed * 0.72
-                + player.arm * 0.80
-                + player.throwing * 0.58
-                + player.catching * 0.55
-                + best_fld * 1.38
-                - len(player.red_traits) * 4.0
-            )
-        )
-    return max(70, min(650, est))
+    return compute_player_overall(player)
 
 
 def compute_draft_potential(player: Player, season_year: int, true_star: int) -> int:

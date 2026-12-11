@@ -10,13 +10,20 @@ from unittest.mock import patch
 
 from core.constants import (
     ACTUAL_STAR_OFFSET,
+    DRAFT_POOL_TEAM_ID,
+    FOREIGN_SCOUT_STRIDE,
     GROWTH_OFFSET,
+    GROWTH_THRESHOLD_SIG_OFFSET,
+    GROWTH_THRESHOLDS,
     LIVE_STAR_ENTRY_STRIDE,
     LIVE_STAR_POOL_HINT_OFFSET,
     LIVE_STAR_TEAM_STRIDE,
     LIVE_STAR_UID_OFFSET,
     LIVE_STAR_VALUE_OFFSET,
+    MARKET_POOL_STRIDE,
+    MARKET_TYPE_OFFSET,
     PITCH_EMPTY_ID,
+    PITCH_NAMES,
     PLAYER_READ,
     STAR_CANDIDATE_OFFSETS,
     STRIDE,
@@ -25,17 +32,25 @@ from core.constants import (
 from core.models import PitcherRole, Player, PlayerCategory
 from data_source.memory_loader import (
     DEFAULT_SCAN_LOG_PATH,
+    MEM_COMMIT,
+    MEM_PRIVATE,
     MemoryLoadError,
     PRIMARY_HEAP_END,
     PRIMARY_HEAP_START,
+    WRITABLE_PROTECTS,
     ProspiMemoryLoader,
     _ball_sig_ok,
+    _extract_blue_traits,
     _is_valid_name,
     _pick_actual_star,
     detect_season_year,
     detect_user_team_id,
+    is_valid_growth_signature,
     load_last_team_id,
+    parse_draft_record,
+    parse_foreign_scout_record,
     parse_growth_ceilings,
+    parse_market_record,
     parse_player_record,
     save_last_team_id,
 )
@@ -299,7 +314,7 @@ class TestMemoryParser(unittest.TestCase):
         self.assertEqual(len(player.pitch_slots), 3)
         self.assertEqual(player.pitch_slots[0].control_grade, "A")
         self.assertEqual(player.actual_star, 347)
-        self.assertTrue(90 <= player.estimated_star <= 550)
+        self.assertTrue(90 <= player.estimated_star <= 999)
         self.assertEqual(player.growth_ceiling, 90)
         self.assertEqual(player.red_traits, ["strikeout", "hr_prone", "nervous", "walks"])
         self.assertEqual(player.category, PlayerCategory.TWO_WAY)
@@ -491,9 +506,10 @@ class TestMemoryParser(unittest.TestCase):
 
             # Pool 2 (高位址，相隔 > 0x2000000): 2030 季賽存檔庫 (含 2012 出生新秀 -> 2030, 有打席與潛力)
             pool2_base = 0x180000000
-            pool2_size = 12 * STRIDE + GROWTH_OFFSET + 64
+            pool2_size = 12 * STRIDE + GROWTH_THRESHOLD_SIG_OFFSET + 64
             mem2 = bytearray(pool2_size)
             growth_blob = struct.pack("<10i", 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 0, 0)
+            growth_sig = struct.pack("<8i", *GROWTH_THRESHOLDS)
 
             # team_id=1 (中日，玩家球團，有潛力值與累積打席)
             for idx in range(3):
@@ -507,6 +523,7 @@ class TestMemoryParser(unittest.TestCase):
                 off = idx * STRIDE
                 mem2[off : off + PLAYER_READ] = b
                 mem2[off + GROWTH_OFFSET : off + GROWTH_OFFSET + 40] = growth_blob
+                mem2[off + GROWTH_THRESHOLD_SIG_OFFSET : off + GROWTH_THRESHOLD_SIG_OFFSET + 32] = growth_sig
 
             # team_id=0 (巨人，AI 球團，無潛力值)
             for idx in range(3):
@@ -1085,6 +1102,178 @@ class TestMemoryParser(unittest.TestCase):
         for p, (_, _, star, _, _, exp_stage) in zip(players, entries):
             self.assertEqual(p.actual_star, star)
             self.assertEqual(p.growth_stage, exp_stage)
+
+    def test_iter_writable_regions_excludes_executable_and_non_private(self) -> None:
+        """驗證 _iter_writable_regions 僅接受純資料可寫 (0x04/0x08) 且 MEM_PRIVATE (0x20000) 區段。"""
+        import ctypes
+
+        self.assertEqual(WRITABLE_PROTECTS, frozenset({0x04, 0x08}))
+        self.assertNotIn(0x40, WRITABLE_PROTECTS)
+        self.assertNotIn(0x80, WRITABLE_PROTECTS)
+
+        # 模擬 6 個區段：RW+PRIVATE (通過), WC+PRIVATE (通過), RWX+PRIVATE (排除),
+        # EWC+PRIVATE (排除), RW+MEM_IMAGE (排除), RW+MEM_MAPPED (排除)
+        mock_regions = [
+            (0x100000000, 0x10000, MEM_COMMIT, 0x04, MEM_PRIVATE),
+            (0x100010000, 0x10000, MEM_COMMIT, 0x08, MEM_PRIVATE),
+            (0x100020000, 0x10000, MEM_COMMIT, 0x40, MEM_PRIVATE),  # Denuvo .xcode RWX
+            (0x100030000, 0x10000, MEM_COMMIT, 0x80, MEM_PRIVATE),  # EWC
+            (0x100040000, 0x10000, MEM_COMMIT, 0x04, 0x1000000),    # MEM_IMAGE
+            (0x100050000, 0x10000, MEM_COMMIT, 0x04, 0x40000),      # MEM_MAPPED
+        ]
+        idx = {"i": 0}
+
+        def fake_vqe(_handle, _addr_ptr, mbi_ptr, mbi_size):
+            i = idx["i"]
+            if i >= len(mock_regions):
+                return 0
+            base, size, state, protect, rtype = mock_regions[i]
+            idx["i"] = i + 1
+            mbi = mbi_ptr._obj
+            mbi.BaseAddress = base
+            mbi.RegionSize = size
+            mbi.State = state
+            mbi.Protect = protect
+            mbi.Type = rtype
+            return mbi_size
+
+        class DummyKernel32:
+            def __init__(self) -> None:
+                self.VirtualQueryEx = fake_vqe
+
+        loader = ProspiMemoryLoader()
+        loader._pm = type("DummyPM", (), {"process_handle": 1})()
+
+        with patch.object(ctypes, "windll", type("DummyWinDLL", (), {"kernel32": DummyKernel32()})()):
+            got = list(loader._iter_writable_regions(0x100000000, 0x100060000))
+
+        self.assertEqual(got, [(0x100000000, 0x10000), (0x100010000, 0x10000)])
+
+    def test_growth_threshold_signature_validation(self) -> None:
+        """驗證 address + 0xB014 + 0x118 成長門檻簽章：吻合才解析，不吻合回傳空串列。"""
+        growth_raw = struct.pack("<10i", 51000, 30000, 16000, 8000, 4000, 2000, 400, 0, 0, 0)
+        valid_sig = struct.pack("<8i", *GROWTH_THRESHOLDS)
+        bad_sig = struct.pack("<8i", 51000, 30000, 16000, 8000, 4000, 2000, 400, 1)
+
+        self.assertTrue(is_valid_growth_signature(valid_sig))
+        self.assertFalse(is_valid_growth_signature(bad_sig))
+        self.assertFalse(is_valid_growth_signature(b"\x00" * 16))
+        self.assertEqual(parse_growth_ceilings(growth_raw, threshold_sig_raw=valid_sig), [90, 80, 70, 60, 50, 40, 20, 0])
+        self.assertEqual(parse_growth_ceilings(growth_raw, threshold_sig_raw=bad_sig), [])
+
+        # 驗證 ProspiMemoryLoader._read_growth_raw 行為
+        base = 0x101000000
+        loader = ProspiMemoryLoader()
+
+        def fake_read_ok(addr: int, size: int):
+            if addr == base + GROWTH_THRESHOLD_SIG_OFFSET and size == 32:
+                return valid_sig
+            if addr == base + GROWTH_OFFSET and size == 40:
+                return growth_raw
+            return None
+
+        def fake_read_bad(addr: int, size: int):
+            if addr == base + GROWTH_THRESHOLD_SIG_OFFSET and size == 32:
+                return bad_sig
+            if addr == base + GROWTH_OFFSET and size == 40:
+                return growth_raw
+            return None
+
+        with patch.object(loader, "_safe_read", side_effect=fake_read_ok):
+            self.assertEqual(parse_growth_ceilings(loader._read_growth_raw(base)), [90, 80, 70, 60, 50, 40, 20, 0])
+        with patch.object(loader, "_safe_read", side_effect=fake_read_bad):
+            self.assertIsNone(loader._read_growth_raw(base))
+            self.assertEqual(parse_growth_ceilings(loader._read_growth_raw(base)), [])
+
+    def test_blue_traits_and_pitch_names_2026(self) -> None:
+        """驗證 2026 版青特（等級型 bit3 切換 + 變體型 bitmask）與球種名稱表。"""
+        # 驗證 2026 實機球種名稱更新
+        self.assertEqual(PITCH_NAMES[36], "原創球種")
+        self.assertEqual(PITCH_NAMES[38], "真滑球")
+        self.assertEqual(PITCH_NAMES[39], "自然噴射球")
+        self.assertEqual(PITCH_NAMES[40], "慢速魔球")
+        self.assertEqual(PITCH_NAMES[41], "強力曲球")
+        self.assertEqual(PITCH_NAMES[42], "螺旋指叉球")
+        self.assertEqual(PITCH_NAMES[43], "變速指叉球")
+
+        buf = self._build_base_record()
+        buf[0xA16] = 1
+        buf[0xA17] = 1
+        struct.pack_into("<H", buf, 0xA18, 2002)
+        name_bytes = "青特\x00測試\x00".encode("utf-8")
+        buf[0x914 : 0x914 + len(name_bytes)] = name_bytes
+        # 等級型 nibble 0..10:
+        # n0 = 0x0B (bit3=1, grade=3=A) -> 短打A + 巧打型打者
+        # n1 = 0x02 (bit3=0, grade=2=B) -> 得分機會B
+        # n10 = 0x08 (bit3=1, grade=0=D) -> 滿壘男 (D 為中性不萃取抗傷能力)
+        # n6 = 0x07 (bit3=0, grade=7=E) -> 負面等級不應進入 blue_traits
+        _set_nibble(buf, 0, 0x0B)
+        _set_nibble(buf, 1, 0x02)
+        _set_nibble(buf, 6, 0x07)
+        _set_nibble(buf, 10, 0x08)
+
+        # 變體型 nibble 11..27:
+        # n11: bit2 (對變化球○) + bit3 (對直球○)
+        # n12: bit1 (威壓感[野手]) + bit2 (廣角打法)
+        # n13: bit1 (三振 - 紅特，必須排除於 blue_traits)
+        # n24: bit2 (守備職人) + bit3 (奪三振)
+        # n27: bit2 (大場面) + bit3 (哥吉拉)
+        _set_nibble(buf, 11, (1 << 2) | (1 << 3))
+        _set_nibble(buf, 12, (1 << 1) | (1 << 2))
+        _set_nibble(buf, 13, 1 << 1)
+        _set_nibble(buf, 24, (1 << 2) | (1 << 3))
+        _set_nibble(buf, 27, (1 << 2) | (1 << 3))
+
+        expected_blues = [
+            "短打A",
+            "巧打型打者",
+            "得分機會B",
+            "滿壘男",
+            "對變化球○",
+            "對直球○",
+            "威壓感[野手]",
+            "廣角打法",
+            "守備職人",
+            "奪三振",
+            "大場面",
+            "哥吉拉",
+        ]
+        self.assertEqual(_extract_blue_traits(bytes(buf)), expected_blues)
+
+        # 1. parse_player_record
+        p_main = parse_player_record(bytes(buf))
+        self.assertIsNotNone(p_main)
+        assert p_main is not None
+        self.assertEqual(p_main.blue_traits, expected_blues)
+        self.assertIn("strikeout", p_main.red_traits)
+        self.assertNotIn("三振", p_main.blue_traits)
+
+        # 2. parse_draft_record
+        draft_buf = bytearray(buf)
+        draft_buf[0xA16] = DRAFT_POOL_TEAM_ID
+        draft_buf[0xA17] = DRAFT_POOL_TEAM_ID
+        struct.pack_into("<H", draft_buf, 0xA18, 2008)
+        p_draft = parse_draft_record(bytes(draft_buf))
+        self.assertIsNotNone(p_draft)
+        assert p_draft is not None
+        self.assertEqual(p_draft.blue_traits, expected_blues)
+
+        # 3. parse_foreign_scout_record
+        scout_buf = bytearray(draft_buf[:FOREIGN_SCOUT_STRIDE])
+        scout_buf[0xA14] = 0x10
+        p_scout = parse_foreign_scout_record(bytes(scout_buf))
+        self.assertIsNotNone(p_scout)
+        assert p_scout is not None
+        self.assertEqual(p_scout.blue_traits, expected_blues)
+
+        # 4. parse_market_record
+        mkt_buf = bytearray(MARKET_POOL_STRIDE)
+        mkt_buf[:PLAYER_READ] = buf
+        struct.pack_into("<I", mkt_buf, MARKET_TYPE_OFFSET, 1)  # DOMESTIC_FA
+        p_mkt = parse_market_record(bytes(mkt_buf))
+        self.assertIsNotNone(p_mkt)
+        assert p_mkt is not None
+        self.assertEqual(p_mkt.blue_traits, expected_blues)
 
 
 if __name__ == "__main__":
