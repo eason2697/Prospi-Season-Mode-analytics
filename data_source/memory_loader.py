@@ -63,7 +63,6 @@ from core.constants import (
     MARKET_NEG_ASK_OFFSET,
     MARKET_NEG_ENTRY_STRIDE,
     MARKET_NEG_PTR_ADJUST,
-    MARKET_NEG_STAR_OFFSET,
     MARKET_POOL_STRIDE,
     MARKET_STATUS_OFFSET,
     MARKET_TYPE_MAP,
@@ -2508,12 +2507,9 @@ class ProspiMemoryLoader:
                     if p0 == p1 and rec_addr in addr_map:
                         target_p = addr_map[rec_addr]
                         ask = _u32(raw, MARKET_NEG_ASK_OFFSET)
-                        star_val = _u32(raw, MARKET_NEG_STAR_OFFSET)
                         if ask > 0:
                             target_p.ask_salary = ask
                             matched += 1
-                        if 1 <= star_val <= 999:
-                            target_p.actual_star = star_val
                         misses = 0
                     else:
                         misses += 1

@@ -1289,6 +1289,67 @@ class TestMemoryParser(unittest.TestCase):
         assert p_mkt is not None
         self.assertEqual(p_mkt.blue_traits, expected_blues)
 
+    def test_attach_free_agent_ask_salaries_preserves_star_when_low_salary(self) -> None:
+        """驗證談約表 +0x30 為年俸（如 600/900 万円）時，不可誤覆寫自由契約球員的 actual_star。"""
+        from core.constants import (
+            MARKET_NEG_ASK_OFFSET,
+            MARKET_NEG_ENTRY_STRIDE,
+            MARKET_NEG_PTR_ADJUST,
+            MARKET_NEG_STAR_OFFSET,
+        )
+
+        p_low = Player(
+            name="筒井 大斗",
+            team_id=7,
+            main_position="SS",
+            actual_star=245,
+            estimated_star=245,
+            salary=900,
+            address=0x114E99188,
+            market_type="FREE_AGENT",
+        )
+        p_high = Player(
+            name="中川 虎大",
+            team_id=6,
+            main_position="RF",
+            actual_star=360,
+            estimated_star=358,
+            salary=11000,
+            address=0x114E9C2A8,
+            market_type="FREE_AGENT",
+        )
+
+        table_base = 0x118000000
+        table_buf = bytearray(MARKET_NEG_ENTRY_STRIDE * 2)
+        for idx, (player, ask_val) in enumerate(((p_low, 900), (p_high, 11000))):
+            off = idx * MARKET_NEG_ENTRY_STRIDE
+            ptr = player.address + MARKET_NEG_PTR_ADJUST
+            struct.pack_into("<QQQ", table_buf, off, ptr, ptr, ptr)
+            # 模擬 2026 實機：+0x30 與 +0x5C 皆為年俸（低薪 900 万円落在 1..999 範圍內）
+            struct.pack_into("<I", table_buf, off + MARKET_NEG_STAR_OFFSET, ask_val)
+            struct.pack_into("<I", table_buf, off + MARKET_NEG_ASK_OFFSET, ask_val)
+
+        loader = ProspiMemoryLoader()
+        loader._pm = type("DummyPM", (), {"process_id": 7777})()
+
+        def fake_safe_read(addr: int, size: int):
+            if table_base <= addr < table_base + len(table_buf):
+                rel = addr - table_base
+                return bytes(table_buf[rel : min(len(table_buf), rel + size)])
+            return None
+
+        with (
+            patch.object(loader, "_iter_writable_regions", return_value=[(table_base, len(table_buf))]),
+            patch.object(loader, "_safe_read", side_effect=fake_safe_read),
+        ):
+            matched = loader._attach_free_agent_ask_salaries([p_low, p_high])
+
+        self.assertEqual(matched, 2)
+        self.assertEqual(p_low.ask_salary, 900)
+        self.assertEqual(p_low.actual_star, 245)
+        self.assertEqual(p_high.ask_salary, 11000)
+        self.assertEqual(p_high.actual_star, 360)
+
 
 if __name__ == "__main__":
     unittest.main()

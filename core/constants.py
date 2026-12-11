@@ -152,11 +152,12 @@ MARKET_TYPE_MAP: dict[int, str] = {
     MARKET_TYPE_OVERSEAS_RETURN: "OVERSEAS_RETURN",
 }
 
-# 自由合約談約表 (0x80-stride Negotiation Table，經 エスピノーザ ★425/Ask=22000 & ハーデン ★291/Ask=7200 實機驗證)
+# 自由合約談約表 (0x80-stride Negotiation Table，經實機驗證)
 MARKET_NEG_ENTRY_STRIDE = 0x80
 MARKET_NEG_PTR_OFFSET = 0x00  # <Q: player_market_record_addr + 0x08 (並鏡像於 +0x08, +0x10)
 MARKET_NEG_PTR_ADJUST = 0x08
-MARKET_NEG_STAR_OFFSET = 0x30  # <I: 畫面實機真實星等 (1..999)
+# 注意：2026 版談約表 +0x30 實測為年俸/報價欄位（單位：万円，如 550/600/900/1000+），不可當作星等覆寫 actual_star
+MARKET_NEG_STAR_OFFSET = 0x30
 MARKET_NEG_ASK_OFFSET = 0x5C  # <I: 選手固定期望年俸 Ask (万円)
 TEAM_PITCHER_SLOT_TABLE_OFFSET = 0x0E4F88  # 相對於 team_base，17 個 8-byte 槽位 (<II: uid, meta)
 TEAM_PITCHER_SLOT_COUNT = 17

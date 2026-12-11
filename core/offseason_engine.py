@@ -1414,7 +1414,9 @@ def evaluate_free_agent_pool(
             else:
                 decision = "[不簽]"
                 tag = "[略過]"
-                if not reasons:
+                if (is_domestic_bargain or is_domestic_fit or is_young_upside) and not affordable:
+                    reasons.insert(0, "超出薪資預算空間")
+                elif not reasons:
                     reasons.append("戰力/CP 未達門檻")
         else:
             foreign_room = foreign_count < foreign_limit
@@ -1433,7 +1435,9 @@ def evaluate_free_agent_pool(
             else:
                 decision = "[不簽]"
                 tag = "[洋將名額考量]" if star >= 320 else "[略過]"
-                if not reasons:
+                if (is_elite_foreign or is_solid_foreign) and not affordable:
+                    reasons.insert(0, "超出薪資預算空間")
+                elif not reasons:
                     reasons.append("佔洋將格且性價比不足")
 
         scored_rows.append(
