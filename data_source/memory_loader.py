@@ -7,6 +7,7 @@ from ctypes import wintypes
 from dataclasses import dataclass
 import json
 import logging
+import math
 from pathlib import Path
 import re
 import struct
@@ -36,6 +37,7 @@ from core.constants import (
     FOREIGN_SCOUT_EMPTY_TEAM_ID,
     FOREIGN_SCOUT_STRIDE,
     GROWTH_BASE,
+    GROWTH_CURVE_MAP,
     GROWTH_DENOM,
     GROWTH_OFFSET,
     GROWTH_THRESHOLDS,
@@ -43,6 +45,8 @@ from core.constants import (
     HOT_REGION_END,
     HOT_REGION_START,
     LIVE_STAR_ENTRY_STRIDE,
+    LIVE_STAR_GROWTH_F1_OFFSET,
+    LIVE_STAR_GROWTH_F2_OFFSET,
     LIVE_STAR_POOL_HINT_OFFSET,
     LIVE_STAR_TEAM_MAX_SLOTS,
     LIVE_STAR_TEAM_STRIDE,
@@ -62,6 +66,8 @@ from core.constants import (
     PITCH_MAX_POWER,
     PITCH_SLOT_COUNT,
     PITCHER_APTITUDE_RAW_MAP,
+    PLAYER_GROWTH_CURVE_MASK,
+    PLAYER_GROWTH_CURVE_OFFSET,
     PLAYER_PREV_SALARY_OFFSET,
     PLAYER_READ,
     PLAYER_SALARY_OFFSET,
@@ -238,6 +244,25 @@ def parse_growth_ceilings(growth_raw: Optional[bytes]) -> list[int]:
     if all(v == 0 for v in raw_vals):
         return []
     return [_exp_to_growth_stat(v) for v in raw_vals]
+
+
+def parse_growth_curve(raw: bytes) -> tuple[Optional[int], str]:
+    """解析單筆球員記錄 0x0E60 低 3 bits 的成長曲線 (普通/早熟/晚成/超晚成/兩階段)。"""
+    if len(raw) <= PLAYER_GROWTH_CURVE_OFFSET:
+        return None, ""
+    curve_id = raw[PLAYER_GROWTH_CURVE_OFFSET] & PLAYER_GROWTH_CURVE_MASK
+    return curve_id, GROWTH_CURVE_MAP.get(curve_id, "")
+
+
+def classify_growth_stage(f1: float, f2: float) -> str:
+    """依即時星等表 +0x0C/+0x10 兩組浮點成長倍率判定成長階段（成長期/全盛期/衰退期）。"""
+    if not (math.isfinite(f1) and math.isfinite(f2)) or f2 <= 0.0:
+        return ""
+    if f2 >= 1.25:
+        return "成長期"
+    if f2 >= 0.85 and f1 > 0.50:
+        return "全盛期"
+    return "衰退期"
 
 
 def _estimate_star(
@@ -507,6 +532,7 @@ def parse_player_record(
         hbp=_u16(raw, 0x1082),
     )
 
+    growth_curve_id, growth_curve = parse_growth_curve(raw)
     player = Player(
         name=name,
         team_id=team_id,
@@ -535,6 +561,8 @@ def parse_player_record(
         salary=_u32(raw, PLAYER_SALARY_OFFSET),
         prev_salary=_u32(raw, PLAYER_PREV_SALARY_OFFSET),
         growth_ceilings=parse_growth_ceilings(growth_raw),
+        growth_curve_id=growth_curve_id,
+        growth_curve=growth_curve,
         red_traits=red_traits,
         pitcher_stats=pitcher_stats,
         batter_stats=batter_stats,
@@ -627,6 +655,7 @@ def parse_draft_record(
         red_trait_count=len(red_traits),
     )
 
+    growth_curve_id, growth_curve = parse_growth_curve(raw)
     player = Player(
         name=name,
         team_id=DRAFT_POOL_TEAM_ID,
@@ -653,6 +682,8 @@ def parse_draft_record(
         actual_star=None,
         estimated_star=estimated_star,
         growth_ceilings=parse_growth_ceilings(growth_raw),
+        growth_curve_id=growth_curve_id,
+        growth_curve=growth_curve,
         red_traits=red_traits,
         address=address,
         player_uid=_u32(raw, PLAYER_UID_OFFSET),
@@ -740,6 +771,7 @@ def parse_foreign_scout_record(
     actual_star = _pick_actual_star(raw, estimated_star) if len(raw) >= PLAYER_READ else None
     salary = _u32(raw, PLAYER_SALARY_OFFSET) if len(raw) >= PLAYER_SALARY_OFFSET + 4 else 0
 
+    growth_curve_id, growth_curve = parse_growth_curve(raw)
     player = Player(
         name=name,
         team_id=tid,
@@ -767,6 +799,8 @@ def parse_foreign_scout_record(
         estimated_star=estimated_star,
         salary=salary,
         growth_ceilings=parse_growth_ceilings(growth_raw),
+        growth_curve_id=growth_curve_id,
+        growth_curve=growth_curve,
         red_traits=_extract_red_traits(raw),
         address=address,
         player_uid=_u32(raw, PLAYER_UID_OFFSET),
@@ -941,6 +975,7 @@ def parse_market_record(
         hbp=_u16(raw, 0x1082),
     )
 
+    growth_curve_id, growth_curve = parse_growth_curve(raw)
     player = Player(
         name=name,
         team_id=team_id,
@@ -969,6 +1004,8 @@ def parse_market_record(
         salary=_u32(raw, PLAYER_SALARY_OFFSET),
         prev_salary=_u32(raw, PLAYER_PREV_SALARY_OFFSET),
         growth_ceilings=parse_growth_ceilings(growth_raw),
+        growth_curve_id=growth_curve_id,
+        growth_curve=growth_curve,
         red_traits=_extract_red_traits(raw),
         pitcher_stats=pitcher_stats,
         batter_stats=batter_stats,
@@ -1419,7 +1456,15 @@ class ProspiMemoryLoader:
                 star_val = _u32(raw_team, e_off + LIVE_STAR_VALUE_OFFSET)
                 uid_val = _u32(raw_team, e_off + LIVE_STAR_UID_OFFSET)
                 if uid_val in uid_map and 1 <= star_val <= 999:
-                    uid_map[uid_val].actual_star = star_val
+                    target_player = uid_map[uid_val]
+                    target_player.actual_star = star_val
+                    if e_off + LIVE_STAR_GROWTH_F2_OFFSET + 4 <= len(raw_team):
+                        f1, f2 = struct.unpack_from(
+                            "<ff", raw_team, e_off + LIVE_STAR_GROWTH_F1_OFFSET
+                        )
+                        stage = classify_growth_stage(f1, f2)
+                        if stage:
+                            target_player.growth_stage = stage
                     matched_uids.add(uid_val)
 
         if scan_logger is not None and matched_uids:

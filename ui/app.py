@@ -13,6 +13,8 @@ from core.classifier import format_batter_position_zh, format_pitcher_category_z
 from core.constants import (
     DEFAULT_SEASON_YEAR,
     FIELDING_POSITIONS,
+    GROWTH_CURVE_ORDER,
+    GROWTH_STAGE_ORDER,
     RED_TRAIT_LABELS,
     TEAM_NAMES,
     format_grade_value,
@@ -183,11 +185,16 @@ class PlayerDetailPopup(ctk.CTkToplevel):
             else f"估算★ {player.estimated_star} (無實際★)"
         )
         type_text = player.player_type or "-"
+        growth_text = (
+            f"{player.growth_stage or '-'} / {player.growth_curve or '-'}"
+            if (player.growth_stage or player.growth_curve)
+            else "-"
+        )
         meta_line = (
             f"主守位: {player.main_position}  |  類型: {type_text}  |  "
             f"分類: {player.category.value} ({player.pitcher_role.value})  |  "
             f"年齡: {player.age(season_year)}歲  |  {hand}\n"
-            f"{star_text}"
+            f"{star_text}  |  成長: {growth_text}"
         )
         ctk.CTkLabel(
             header,
@@ -500,6 +507,8 @@ class ProspiAnalyticsApp(ctk.CTk):
         ("role", "分類", 82, "center"),
         ("ptype", "球員類型", 74, "center"),
         ("age", "年齡", 48, "center"),
+        ("growth_stage", "階段", 54, "center"),
+        ("growth_curve", "曲線", 54, "center"),
         ("star", "實際★", 62, "e"),
         ("ceiling", "潛力上限", 72, "center"),
         ("vel_sta", "球速/體力", 92, "center"),
@@ -523,6 +532,8 @@ class ProspiAnalyticsApp(ctk.CTk):
         ("pos", "守位", 82, "center"),
         ("ptype", "球員類型", 74, "center"),
         ("age", "年齡", 48, "center"),
+        ("growth_stage", "階段", 54, "center"),
+        ("growth_curve", "曲線", 54, "center"),
         ("star", "實際★", 62, "e"),
         ("ceiling", "潛力上限", 72, "center"),
         ("ratings", "打/長/速(等第)", 112, "center"),
@@ -1432,6 +1443,8 @@ class ProspiAnalyticsApp(ctk.CTk):
                 "role": role_text,
                 "ptype": ptype_text,
                 "age": str(age) if age > 0 else "-",
+                "growth_stage": p.growth_stage or "-",
+                "growth_curve": p.growth_curve or "-",
                 "star": p.display_star,
                 "ceiling": ceiling_text,
                 "vel_sta": f"{p.velocity}/{format_grade_value(p.stamina)}",
@@ -1454,6 +1467,8 @@ class ProspiAnalyticsApp(ctk.CTk):
                 "role": role_text,
                 "ptype": ptype_text,
                 "age": age if age > 0 else None,
+                "growth_stage": GROWTH_STAGE_ORDER.get(p.growth_stage),
+                "growth_curve": GROWTH_CURVE_ORDER.get(p.growth_curve),
                 "star": p.sort_star,
                 "ceiling": ceiling,
                 "vel_sta": (p.velocity, p.stamina),
@@ -1510,6 +1525,8 @@ class ProspiAnalyticsApp(ctk.CTk):
                 "pos": pos_text,
                 "ptype": ptype_text,
                 "age": str(age) if age > 0 else "-",
+                "growth_stage": p.growth_stage or "-",
+                "growth_curve": p.growth_curve or "-",
                 "star": p.display_star,
                 "ceiling": ceiling_text,
                 "ratings": (
@@ -1536,6 +1553,8 @@ class ProspiAnalyticsApp(ctk.CTk):
                 "pos": pos_text,
                 "ptype": ptype_text,
                 "age": age if age > 0 else None,
+                "growth_stage": GROWTH_STAGE_ORDER.get(p.growth_stage),
+                "growth_curve": GROWTH_CURVE_ORDER.get(p.growth_curve),
                 "star": p.sort_star,
                 "ceiling": ceiling,
                 "ratings": (avg_con, p.power, p.speed),

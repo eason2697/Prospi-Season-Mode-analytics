@@ -274,6 +274,15 @@ class _SimplePlayerTree(ctk.CTkFrame):
         self._row_order = new_order
 
 
+def _fmt_growth_compact(player: Player) -> str:
+    """將成長階段與成長曲線壓縮為精簡文字（如 成長/晚成、全盛/普通、衰退/早熟）。"""
+    stage_short = player.growth_stage.replace("期", "") if player.growth_stage else ""
+    curve = player.growth_curve or ""
+    if stage_short and curve:
+        return f"{stage_short}/{curve}"
+    return stage_short or curve or "-"
+
+
 class TeamManagementView(ctk.CTkFrame):
     """球隊內部管理頁：契約更改/戰力外診斷 + FA 人的補償 28 人保護名單。"""
 
@@ -366,6 +375,8 @@ class TeamManagementView(ctk.CTkFrame):
             ("name", "球員", 118, "w"),
             ("role", "守位", 54, "center"),
             ("age", "年齡", 48, "center"),
+            ("growth_stage", "階段", 52, "center"),
+            ("growth_curve", "曲線", 52, "center"),
             ("tenure", "年資", 50, "center"),
             ("star", "星等", 60, "e"),
             ("ceil", "潛力", 60, "center"),
@@ -409,6 +420,7 @@ class TeamManagementView(ctk.CTkFrame):
             ("name", "球員", 112, "w"),
             ("role", "守位", 50, "center"),
             ("age", "年齡", 46, "center"),
+            ("growth", "成長", 76, "center"),
             ("star", "星等", 56, "e"),
             ("ceil", "潛力", 56, "center"),
             ("score", "保護分", 62, "e"),
@@ -445,6 +457,7 @@ class TeamManagementView(ctk.CTkFrame):
             ("name", "目標球員", 104, "w"),
             ("role", "守位", 48, "center"),
             ("age", "年齡", 44, "center"),
+            ("growth", "成長", 74, "center"),
             ("star", "星等", 54, "e"),
             ("note", "推薦理由", 150, "w"),
         ]
@@ -534,6 +547,8 @@ class TeamManagementView(ctk.CTkFrame):
                         e.player.name + (" [洋]" if e.player.is_foreign else ""),
                         e.role_key,
                         str(e.age) if e.age > 0 else "-",
+                        e.player.growth_stage or "-",
+                        e.player.growth_curve or "-",
                         f"{e.years_in_pro}年" if e.years_in_pro is not None else "-",
                         e.player.display_star,
                         format_grade_value(e.ceiling) if e.ceiling is not None else "-",
@@ -585,6 +600,7 @@ class TeamManagementView(ctk.CTkFrame):
                         e.player.name,
                         e.role_key,
                         str(e.age) if e.age > 0 else "-",
+                        _fmt_growth_compact(e.player),
                         e.player.display_star,
                         format_grade_value(e.ceiling) if e.ceiling is not None else "-",
                         f"{e.score:.1f}" if e.score > 0 else "-",
@@ -619,6 +635,7 @@ class TeamManagementView(ctk.CTkFrame):
                         s.player.name,
                         s.role_key,
                         str(s.age) if s.age > 0 else "-",
+                        _fmt_growth_compact(s.player),
                         s.player.display_star,
                         s.note,
                     ],
@@ -665,6 +682,8 @@ class TeamManagementView(ctk.CTkFrame):
             ("name", "球員", 116, "w"),
             ("role", "守位", 50, "center"),
             ("age", "年齡", 44, "center"),
+            ("growth_stage", "階段", 52, "center"),
+            ("growth_curve", "曲線", 52, "center"),
             ("star", "星等", 56, "e"),
             ("ceil", "潛力", 56, "center"),
             ("headroom", "成長空間", 68, "e"),
@@ -719,6 +738,8 @@ class TeamManagementView(ctk.CTkFrame):
                         pl.player.name + (" [助]" if pl.player.is_foreign else ""),
                         pl.role_key,
                         str(pl.age) if pl.age > 0 else "-",
+                        pl.player.growth_stage or "-",
+                        pl.player.growth_curve or "-",
                         pl.player.display_star,
                         format_grade_value(pl.potential_score),
                         f"{pl.growth_headroom:+d}★",

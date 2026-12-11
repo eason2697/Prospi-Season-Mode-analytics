@@ -1005,6 +1005,87 @@ class TestMemoryParser(unittest.TestCase):
             self.assertEqual([p.name for p in removed], ["跨區未選三"])
             self.assertEqual(removed[0].draft_picked_round, 1)
 
+    def test_growth_curve_and_stage_parsing(self) -> None:
+        from core.constants import (
+            LIVE_STAR_GROWTH_F1_OFFSET,
+            LIVE_STAR_GROWTH_F2_OFFSET,
+            PLAYER_GROWTH_CURVE_OFFSET,
+        )
+        from data_source.memory_loader import classify_growth_stage, parse_growth_curve
+
+        # 1. 驗證 0x0E60 低 3 bits 成長曲線對照表（含高位旗標遮罩）
+        cases = [
+            (0x00, 0, "普通"),
+            (0x40, 0, "普通"),
+            (0x01, 1, "早熟"),
+            (0x11, 1, "早熟"),
+            (0x02, 2, "晚成"),
+            (0x03, 3, "超晚成"),
+            (0x45, 5, "兩階段"),
+        ]
+        for raw_byte, exp_id, exp_name in cases:
+            buf = self._build_base_record()
+            name_bytes = "測試\x00選手\x00".encode("utf-8")
+            buf[0x914 : 0x914 + len(name_bytes)] = name_bytes
+            buf[0xA16] = 1
+            struct.pack_into("<H", buf, 0xA18, 2005)
+            buf[PLAYER_GROWTH_CURVE_OFFSET] = raw_byte
+            cid, cname = parse_growth_curve(bytes(buf))
+            self.assertEqual((cid, cname), (exp_id, exp_name))
+            player = parse_player_record(bytes(buf), address=0x100850000)
+            self.assertIsNotNone(player)
+            assert player is not None
+            self.assertEqual(player.growth_curve_id, exp_id)
+            self.assertEqual(player.growth_curve, exp_name)
+
+        # 2. 驗證成長倍率 -> 成長階段分類
+        self.assertEqual(classify_growth_stage(1.10, 1.43), "成長期")
+        self.assertEqual(classify_growth_stage(0.77, 1.43), "成長期")
+        self.assertEqual(classify_growth_stage(0.99, 1.30), "成長期")
+        self.assertEqual(classify_growth_stage(1.00, 1.10), "全盛期")
+        self.assertEqual(classify_growth_stage(0.90, 1.00), "全盛期")
+        self.assertEqual(classify_growth_stage(0.70, 0.90), "全盛期")
+        self.assertEqual(classify_growth_stage(0.45, 0.90), "衰退期")
+        self.assertEqual(classify_growth_stage(0.35, 0.81), "衰退期")
+        self.assertEqual(classify_growth_stage(0.30, 0.72), "衰退期")
+        self.assertEqual(classify_growth_stage(0.0, 0.0), "")
+
+        # 3. 驗證 _enrich_live_stars 同步填入 growth_stage
+        pool_base = 0x100440C10
+        table_base = pool_base + LIVE_STAR_POOL_HINT_OFFSET
+        table_buf = bytearray(15 * LIVE_STAR_TEAM_STRIDE)
+        t_off = 2 * LIVE_STAR_TEAM_STRIDE
+        entries = [
+            (0, 100101, 360, 1.10, 1.43, "成長期"),
+            (1, 100102, 416, 0.70, 0.90, "全盛期"),
+            (2, 100103, 369, 0.30, 0.72, "衰退期"),
+        ]
+        players = []
+        for slot, uid, star, f1, f2, _ in entries:
+            e_off = t_off + slot * LIVE_STAR_ENTRY_STRIDE
+            struct.pack_into("<I", table_buf, e_off + LIVE_STAR_VALUE_OFFSET, star)
+            struct.pack_into("<I", table_buf, e_off + LIVE_STAR_UID_OFFSET, uid)
+            struct.pack_into("<ff", table_buf, e_off + LIVE_STAR_GROWTH_F1_OFFSET, f1, f2)
+            players.append(
+                Player(name=f"測試{slot}", team_id=1, address=pool_base + slot * STRIDE, player_uid=uid)
+            )
+
+        loader = ProspiMemoryLoader()
+
+        def fake_safe_read(addr: int, size: int):
+            if table_base <= addr < table_base + len(table_buf):
+                rel = addr - table_base
+                return bytes(table_buf[rel : min(len(table_buf), rel + size)])
+            return None
+
+        with patch.object(loader, "_safe_read", side_effect=fake_safe_read):
+            matched = loader._enrich_live_stars(players, [(pool_base, 0x10000000)], pool_base)
+
+        self.assertEqual(matched, 3)
+        for p, (_, _, star, _, _, exp_stage) in zip(players, entries):
+            self.assertEqual(p.actual_star, star)
+            self.assertEqual(p.growth_stage, exp_stage)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -210,6 +210,9 @@ class Player:
     prev_salary: int = 0  # 前年俸 (万円, 0x0F2C)
     ask_salary: int = 0  # 自由合約期望年俸 Ask (万円, 0x80 談約表 +0x30)
     growth_ceilings: list[int] = field(default_factory=list)
+    growth_curve_id: Optional[int] = None  # 0x0E60 & 0x07 (0=普通, 1=早熟, 2=晚成, 3=超晚成, 5=兩階段)
+    growth_curve: str = ""  # 普通 / 早熟 / 晚成 / 超晚成 / 兩階段 / 特殊 / ""
+    growth_stage: str = ""  # 成長期 / 全盛期 / 衰退期 / "" (由即時星等表 +0x0C/+0x10 判定)
 
     # 紅特與數據
     red_traits: list[str] = field(default_factory=list)

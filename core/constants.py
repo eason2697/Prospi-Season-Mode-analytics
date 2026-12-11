@@ -81,6 +81,29 @@ PITCHER_APTITUDE_RAW_MAP: tuple[str, ...] = ("-", "-", "△", "○", "○", "○
 
 # 球員唯一 ID 與球團投手登錄槽位表（經實機 4 球團 + 動態對調 Diff 驗證）
 PLAYER_UID_OFFSET = 0x08F8  # <I (uint32)
+PLAYER_GROWTH_CURVE_OFFSET = 0x0E60  # u8 & 0x07: 成長曲線 (經實機 13 名中日球員與全聯盟 788 人驗證)
+PLAYER_GROWTH_CURVE_MASK = 0x07
+GROWTH_CURVE_MAP: dict[int, str] = {
+    0: "普通",
+    1: "早熟",
+    2: "晚成",
+    3: "超晚成",
+    4: "特殊",
+    5: "兩階段",
+}
+GROWTH_STAGE_ORDER: dict[str, int] = {
+    "成長期": 1,
+    "全盛期": 2,
+    "衰退期": 3,
+}
+GROWTH_CURVE_ORDER: dict[str, int] = {
+    "早熟": 1,
+    "普通": 2,
+    "晚成": 3,
+    "超晚成": 4,
+    "兩階段": 5,
+    "特殊": 6,
+}
 PLAYER_SALARY_OFFSET = 0x0F28  # <I (uint32, 現年俸，單位：万円)
 PLAYER_PREV_SALARY_OFFSET = 0x0F2C  # <I (uint32, 前年俸，單位：万円)
 
@@ -251,6 +274,8 @@ LIVE_STAR_ENTRY_STRIDE = 0x54
 LIVE_STAR_TEAM_STRIDE = 0x1780
 LIVE_STAR_VALUE_OFFSET = 0x00  # <I: 畫面實機即時星等 (1..999)
 LIVE_STAR_UID_OFFSET = 0x08    # <I: player_uid (對齊 raw[0x08F8])
+LIVE_STAR_GROWTH_F1_OFFSET = 0x0C  # <f: 成長階段倍率 f1 (經實機 19 名中日球員與全聯盟 716 人驗證)
+LIVE_STAR_GROWTH_F2_OFFSET = 0x10  # <f: 成長階段倍率 f2 (>=1.25 成長期 / 0.85..1.25且f1>0.5 全盛期 / 其餘衰退期)
 LIVE_STAR_TEAM_MAX_SLOTS = 72
 LIVE_STAR_POOL_HINT_OFFSET = 0x36D1008  # 相對於季賽主 Pool 基底的常見位移提示（優先快速驗證，未命中則動態掃描）
 
