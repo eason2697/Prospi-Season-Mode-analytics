@@ -652,11 +652,12 @@ def build_draft_board(
             avg_c = int(round((p.contact_r + p.contact_l) / 2.0))
             stats_str = f"巧{avg_c}/長{p.power}/速{p.speed}"
 
-        traits_str = (
-            " / ".join(RED_TRAIT_LABELS.get(k, k) for k in p.red_traits)
-            if p.red_traits
-            else "-"
-        )
+        trait_parts: list[str] = []
+        if p.blue_traits:
+            trait_parts.append("青:" + "/".join(p.blue_traits))
+        if p.red_traits:
+            trait_parts.append("紅:" + "/".join(RED_TRAIT_LABELS.get(k, k) for k in p.red_traits))
+        traits_str = " | ".join(trait_parts) if trait_parts else "-"
 
         future_star = p.draft_future_star
         salary_tier, est_bonus_man = classify_draft_salary_tier(

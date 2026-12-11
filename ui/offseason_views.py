@@ -958,7 +958,7 @@ class ScoutingRadarView(ctk.CTkFrame):
             ("spd", "走力", 50, "center"),
             ("arm", "肩力", 50, "center"),
             ("fld", "守備", 50, "center"),
-            ("traits", "紅特", 68, "center"),
+            ("traits", "特殊能力", 140, "w"),
             ("fit", "Value分", 58, "e"),
         ]
         self._draft_tree = _SimplePlayerTree(right, d_cols, on_inspect=self._on_inspect)

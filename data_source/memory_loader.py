@@ -182,14 +182,28 @@ def _extract_ability_nibbles(raw: bytes) -> list[int]:
 
 
 def _extract_red_traits(raw: bytes) -> list[str]:
-    """依 bitmask (nibble & (1 << bit)) != 0 解析紅特並去重。"""
-    nibbles = _extract_ability_nibbles(raw)
+    """解析 2026 版所有負面紅特（等級型 E/F/G + 變體型 bitmask）並去重。"""
+    nibbles = _extract_ability_nibbles(raw)[: ABIL_BYTES * 2]
     traits: list[str] = []
     seen: set[str] = set()
-    for idx, bit, key, _ in RED_TRAIT_BIT_RULES:
-        if idx < len(nibbles) and (nibbles[idx] & (1 << bit)) != 0 and key not in seen:
+
+    def _add(key: str) -> None:
+        if key and key not in seen:
             seen.add(key)
             traits.append(key)
+
+    # 等級型負面紅特 (nibble 0..10): low 3 bits in (5, 6, 7) => G / F / E
+    for idx in range(min(11, len(nibbles))):
+        grade = nibbles[idx] & 0x07
+        if grade in (5, 6, 7):
+            base_name = ABIL_KNOWN.get(idx, "")
+            if base_name:
+                _add(f"{base_name}{ABIL_LEVELS[grade]}")
+
+    # 變體型負面紅特 (nibble 11..27)
+    for idx, bit, key, _ in RED_TRAIT_BIT_RULES:
+        if idx < len(nibbles) and (nibbles[idx] & (1 << bit)) != 0:
+            _add(key)
     return traits
 
 

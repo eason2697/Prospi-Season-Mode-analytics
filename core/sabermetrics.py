@@ -373,11 +373,19 @@ _OFFLINE_GRADED_TRAIT_BASE: dict[str, tuple[str, int]] = {
 
 _OFFLINE_RED_TRAIT_PENALTY: dict[str, tuple[str, int]] = {
     "strikeout": ("fielder", -7),
+    "hit_react_down": ("pitcher", -7),
+    "bunt_dash_down": ("common", -2),
+    "close_game_down": ("pitcher", -6),
     "bad_luck": ("pitcher", -12),
     "hr_prone": ("pitcher", -7),
     "nervous": ("pitcher", -6),
+    "vs_runner_down": ("pitcher", -6),
     "walks": ("pitcher", -6),
+    "shoot_spin": ("pitcher", -6),
     "slow_starter": ("pitcher", -6),
+    "vel_unstable": ("pitcher", -6),
+    "choke_near_win": ("pitcher", -10),
+    "infield_hit_down": ("fielder", -6),
 }
 
 
@@ -663,10 +671,14 @@ def _offline_trait_deltas(player: Player) -> tuple[int, int, int]:
             bucket = "pitcher" if player.main_position == "P" else "fielder"
             deltas[bucket] += 6
 
+    neg_grade_mult = {"E": -1, "F": -2, "G": -3}
     for key in player.red_traits:
         if key in _OFFLINE_RED_TRAIT_PENALTY:
             bucket, pts = _OFFLINE_RED_TRAIT_PENALTY[key]
             deltas[bucket] += pts
+        elif len(key) >= 2 and key[-1] in neg_grade_mult and key[:-1] in _OFFLINE_GRADED_TRAIT_BASE:
+            bucket, unit_raw = _OFFLINE_GRADED_TRAIT_BASE[key[:-1]]
+            deltas[bucket] += _trunc_div(unit_raw * neg_grade_mult[key[-1]], 4)
         else:
             bucket = "pitcher" if player.main_position == "P" else "fielder"
             deltas[bucket] -= 6

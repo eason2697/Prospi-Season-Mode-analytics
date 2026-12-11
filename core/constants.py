@@ -250,17 +250,27 @@ def format_grade_value(value: int | float | None, *, show_value: bool = True) ->
         return grade
     return f"{grade}{int(round(value))}"
 
-# 紅特 bitmask 對照表: (nibble_index, bit, key, label_zh)
+# 紅特 bitmask 對照表 (nibble 11..27): (nibble_index, bit, key, label_zh)
 RED_TRAIT_BIT_RULES: tuple[tuple[int, int, str, str], ...] = (
     (13, 1, "strikeout", "三振"),
+    (14, 1, "hit_react_down", "擊球反應▼"),
+    (14, 3, "bunt_dash_down", "短打衝刺▼"),
+    (15, 3, "close_game_down", "拉鋸戰✕"),
     (16, 3, "bad_luck", "敗運"),
     (18, 1, "hr_prone", "一發"),
     (18, 2, "nervous", "抗壓弱"),
     (18, 3, "nervous", "抗壓弱"),
+    (19, 3, "vs_runner_down", "對跑者✕"),
     (20, 0, "walks", "四球"),
     (20, 1, "walks", "四球"),
+    (20, 2, "shoot_spin", "噴射球旋轉"),
+    (20, 3, "shoot_spin", "噴射球旋轉"),
     (21, 0, "slow_starter", "慢熱"),
     (21, 1, "slow_starter", "慢熱"),
+    (21, 3, "vel_unstable", "球速穩定✕"),
+    (22, 0, "choke_near_win", "近勝情怯"),
+    (22, 1, "choke_near_win", "近勝情怯"),
+    (22, 3, "infield_hit_down", "內野安打✕"),
 )
 
 RED_TRAIT_LABELS: dict[str, str] = {
@@ -380,6 +390,15 @@ BATTING_STYLE_RAW_MAP: dict[tuple[bool, int], int] = {
     (True, 2): 5,   # 力量型打者
     (False, 3): 6,  # 全壘打藝術家
 }
+BATTING_STYLE_NAMES: tuple[str, ...] = (
+    "滾地球型",
+    "低仰角",
+    "中仰角",
+    "高仰角",
+    "平飛球強襲",
+    "力量型打者",
+    "全壘打藝術家",
+)
 BATTING_STYLE_UNKNOWN = 0xFF
 
 # 單筆球員記錄內建星等偏移量（年度星等陣列首項，經實機 789/789 球員驗證非零）

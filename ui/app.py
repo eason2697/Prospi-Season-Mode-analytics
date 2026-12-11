@@ -11,6 +11,7 @@ import customtkinter as ctk
 
 from core.classifier import format_batter_position_zh, format_pitcher_category_zh
 from core.constants import (
+    BATTING_STYLE_NAMES,
     DEFAULT_SEASON_YEAR,
     FIELDING_POSITIONS,
     GROWTH_CURVE_ORDER,
@@ -98,11 +99,42 @@ def _fmt_red_traits(keys: list[str]) -> str:
     return " / ".join(RED_TRAIT_LABELS.get(k, k) for k in keys)
 
 
-def _fmt_batter_status_and_traits(tags: list[str], red_traits: list[str]) -> str:
-    parts = list(tags) + [RED_TRAIT_LABELS.get(k, k) for k in red_traits]
-    if not parts:
+def _fmt_blue_traits(traits: list[str]) -> str:
+    if not traits:
         return "-"
-    return " / ".join(parts)
+    return " / ".join(traits)
+
+
+def _fmt_batting_style(player: Player) -> str:
+    if player.category == PlayerCategory.PITCHER:
+        return ""
+    if 0 <= player.batting_style < len(BATTING_STYLE_NAMES):
+        return BATTING_STYLE_NAMES[player.batting_style]
+    return ""
+
+
+def _fmt_player_traits_summary(
+    tags: list[str],
+    blue_traits: list[str],
+    red_traits: list[str],
+) -> str:
+    """整合分項狀態標籤、所有青特與所有紅特（不含狀態改變類綠特）。"""
+    sections: list[str] = []
+    if tags:
+        sections.append(" / ".join(tags))
+    if blue_traits:
+        sections.append("青:" + "/".join(blue_traits))
+    if red_traits:
+        sections.append("紅:" + "/".join(RED_TRAIT_LABELS.get(k, k) for k in red_traits))
+    return " | ".join(sections) if sections else "-"
+
+
+def _fmt_batter_status_and_traits(
+    tags: list[str],
+    red_traits: list[str],
+    blue_traits: Optional[list[str]] = None,
+) -> str:
+    return _fmt_player_traits_summary(tags, blue_traits or [], red_traits)
 
 
 def _classify_pitcher_row_tier(outs: int, m: Any) -> str:
@@ -138,7 +170,7 @@ def _classify_batter_row_tier(m: Any) -> str:
 
 
 class PlayerDetailPopup(ctk.CTkToplevel):
-    """點擊球員開啟的詳情視窗：守位適性、球種庫與紅特。"""
+    """點擊球員開啟的詳情視窗：守位適性、球種庫與完整特殊能力（青特/紅特/彈道）。"""
 
     def __init__(
         self,
@@ -148,7 +180,7 @@ class PlayerDetailPopup(ctk.CTkToplevel):
     ) -> None:
         super().__init__(master)
         self.title(f"球員詳情 — {player.name}")
-        self.geometry("620x560")
+        self.geometry("640x620")
         self.configure(fg_color=BG_DARK)
         self.transient(master)
         self.grab_set()
@@ -319,20 +351,59 @@ class PlayerDetailPopup(ctk.CTkToplevel):
                 pitch_frame, text="無有效球種資料", text_color=FG_MUTED
             ).pack(anchor="w", padx=16, pady=(0, 10))
 
-        # 紅特
+        # 特殊能力（青特 / 紅特 / 彈道，不含狀態改變類綠特）
         trait_frame = ctk.CTkFrame(scroll, fg_color=BG_PANEL, corner_radius=8)
         trait_frame.pack(fill="x", pady=(0, 6))
         ctk.CTkLabel(
             trait_frame,
-            text="紅特 (負面特殊能力)",
+            text="特殊能力（全部青特・紅特，不含狀態改變類）",
             font=ctk.CTkFont(size=14, weight="bold"),
-        ).pack(anchor="w", padx=12, pady=(8, 4))
-        trait_color = "#f87171" if player.red_traits else FG_MUTED
+        ).pack(anchor="w", padx=12, pady=(8, 6))
+
+        style_name = _fmt_batting_style(player)
+        if style_name:
+            style_row = ctk.CTkFrame(trait_frame, fg_color="transparent")
+            style_row.pack(fill="x", padx=16, pady=(0, 4))
+            ctk.CTkLabel(
+                style_row,
+                text="彈道／風格：",
+                text_color=FG_MUTED,
+                font=ctk.CTkFont(size=12, weight="bold"),
+            ).pack(side="left")
+            ctk.CTkLabel(
+                style_row,
+                text=style_name,
+                text_color="#c084fc",
+                font=ctk.CTkFont(size=12, weight="bold"),
+            ).pack(side="left")
+
+        ctk.CTkLabel(
+            trait_frame,
+            text=f"青特 ({len(player.blue_traits)})",
+            text_color="#38bdf8" if player.blue_traits else FG_MUTED,
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).pack(anchor="w", padx=16, pady=(2, 2))
+        ctk.CTkLabel(
+            trait_frame,
+            text=_fmt_blue_traits(player.blue_traits),
+            text_color="#7dd3fc" if player.blue_traits else FG_MUTED,
+            wraplength=550,
+            justify="left",
+        ).pack(anchor="w", padx=24, pady=(0, 6))
+
+        ctk.CTkLabel(
+            trait_frame,
+            text=f"紅特 ({len(player.red_traits)})",
+            text_color="#f87171" if player.red_traits else FG_MUTED,
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).pack(anchor="w", padx=16, pady=(2, 2))
         ctk.CTkLabel(
             trait_frame,
             text=_fmt_red_traits(player.red_traits),
-            text_color=trait_color,
-        ).pack(anchor="w", padx=16, pady=(0, 10))
+            text_color="#fca5a5" if player.red_traits else FG_MUTED,
+            wraplength=550,
+            justify="left",
+        ).pack(anchor="w", padx=24, pady=(0, 10))
 
 
 class SortableDataTable(ctk.CTkFrame):
@@ -523,7 +594,7 @@ class ProspiAnalyticsApp(ctk.CTk):
         ("k_bb_pct", "K-BB%", 62, "e"),
         ("babip", "BABIP", 62, "e"),
         ("qs_pct", "QS%", 58, "e"),
-        ("tags", "分項標籤", 130, "w"),
+        ("tags", "標籤/特殊能力", 200, "w"),
     ]
 
     BATTER_COLUMNS: list[tuple[str, str, int, str]] = [
@@ -548,7 +619,7 @@ class ProspiAnalyticsApp(ctk.CTk):
         ("babip", "BABIP", 62, "e"),
         ("woba", "wOBA", 60, "e"),
         ("wrc_plus", "wRC+", 54, "e"),
-        ("traits", "狀態/紅特", 130, "w"),
+        ("traits", "狀態/特殊能力", 200, "w"),
     ]
 
     NAV_ITEMS: tuple[tuple[str, str, str], ...] = (
@@ -1436,7 +1507,7 @@ class ProspiAnalyticsApp(ctk.CTk):
 
             m = compute_pitcher_metrics(p.pitcher_stats)
             role_text = format_pitcher_category_zh(p)
-            tags_text = " / ".join(m.split_tags) if m.split_tags else "-"
+            tags_text = _fmt_player_traits_summary(m.split_tags, p.blue_traits, p.red_traits)
             display = {
                 "squad": squad_text,
                 "name": p.name,
@@ -1518,7 +1589,7 @@ class ProspiAnalyticsApp(ctk.CTk):
             )
             pos_text = format_batter_position_zh(p)
             avg_con = int(round((p.contact_r + p.contact_l) / 2.0))
-            traits_text = _fmt_batter_status_and_traits(m.tags, p.red_traits)
+            traits_text = _fmt_batter_status_and_traits(m.tags, p.red_traits, p.blue_traits)
             display = {
                 "squad": squad_text,
                 "name": p.name,
@@ -1569,7 +1640,7 @@ class ProspiAnalyticsApp(ctk.CTk):
                 "babip": m.babip,
                 "woba": m.woba,
                 "wrc_plus": m.wrc_plus,
-                "traits": len(m.tags) + len(p.red_traits),
+                "traits": len(m.tags) + len(p.blue_traits) + len(p.red_traits),
             }
             row_tier = _classify_batter_row_tier(m)
             batter_rows.append((p, display, sort_vals, row_tier))

@@ -1245,8 +1245,22 @@ class TestMemoryParser(unittest.TestCase):
         self.assertIsNotNone(p_main)
         assert p_main is not None
         self.assertEqual(p_main.blue_traits, expected_blues)
+        self.assertIn("抗壓性E", p_main.red_traits)
         self.assertIn("strikeout", p_main.red_traits)
         self.assertNotIn("三振", p_main.blue_traits)
+        self.assertNotIn("抗壓性E", p_main.blue_traits)
+
+        # 驗證擴充變體型負面紅特 (擊球反應▼ / 對跑者✕ / 近勝情怯)
+        neg_buf = bytearray(buf)
+        _set_nibble(neg_buf, 14, 1 << 1)  # 擊球反應▼
+        _set_nibble(neg_buf, 19, 1 << 3)  # 對跑者✕
+        _set_nibble(neg_buf, 22, 1 << 0)  # 近勝情怯
+        p_neg = parse_player_record(bytes(neg_buf))
+        self.assertIsNotNone(p_neg)
+        assert p_neg is not None
+        self.assertIn("hit_react_down", p_neg.red_traits)
+        self.assertIn("vs_runner_down", p_neg.red_traits)
+        self.assertIn("choke_near_win", p_neg.red_traits)
 
         # 2. parse_draft_record
         draft_buf = bytearray(buf)
