@@ -2123,14 +2123,23 @@ class ProspiMemoryLoader:
                 best_pool = pool_list
 
         # 遊戲動態配置 140 名選秀新秀時可能跨堆積區分裂（例如 100 人 + 40 人相距 > 6MB），
-        # 但全部 140 份 0xA0 元資料條目皆指向各自新秀位址 (+0x08)。
-        # 先以主叢集位址為提示對全部候選進行元資料匹配：若命中元資料表，即合併所有跨區真實新秀並剔除已指名者。
+        # 且堆積區內可能同時存在靜態壓縮複本 (如 stride 0xE90) 與即時選秀會議物件群，
+        # 兩者同在一個超大可寫區段內卻相距數百 MB。
+        # 因此將全部叢集起點皆作為熱區提示傳入，並於未命中時備援掃描同區段其餘範圍，確保命中 0xA0 元資料表。
         hint_addr = min((p.address for p in best_pool if p.address != 0), default=None)
+        cluster_anchors: list[int] = []
+        if hint_addr is not None:
+            cluster_anchors.append(hint_addr)
+        for cl in clusters:
+            cl_addr = min((p.address for p in cl if p.address != 0), default=0)
+            if cl_addr != 0 and cl_addr not in cluster_anchors:
+                cluster_anchors.append(cl_addr)
         all_candidates = [p for _, p in raw_hits]
         matched_meta = self._enrich_draft_metadata(
             all_candidates,
             regions,
             hint_addr=hint_addr,
+            hint_addrs=cluster_anchors,
         )
         if matched_meta > 0:
             merged: dict[tuple[str, int], Player] = {}
@@ -2151,6 +2160,7 @@ class ProspiMemoryLoader:
         search_regions: list[tuple[int, int]],
         *,
         hint_addr: Optional[int] = None,
+        hint_addrs: Optional[Iterable[int]] = None,
     ) -> int:
         """從選秀會議遊戲內部 0xA0-stride 元資料表補齊未來★ (+0x18)、元資料位址與已指名狀態 (+0x0C)。"""
         addr_map = {
@@ -2161,61 +2171,109 @@ class ProspiMemoryLoader:
         if not addr_map:
             return 0
 
-        anchor_addr = hint_addr if hint_addr is not None else min(p.address for p in prospects if p.address != 0)
-        ordered_regions = sorted(
-            search_regions,
-            key=lambda r: (0 if r[0] <= anchor_addr < r[0] + r[1] else 1, r[0]),
-        )
+        anchors: list[int] = []
+        if hint_addrs is not None:
+            for a in hint_addrs:
+                if a and a not in anchors:
+                    anchors.append(a)
+        if hint_addr is not None and hint_addr not in anchors:
+            anchors.insert(0, hint_addr)
+        if not anchors:
+            anchors.append(min(p.address for p in prospects if p.address != 0))
 
-        # 優先掃描主選秀池前後 +/- 32MB 範圍，快速命中全部 140 份 0xA0 元資料條目
+        # 第一階段：建立每個候選叢集前後 ±32MB 的合併熱區視窗（涵蓋所有叢集，避免單一靜態叢集遮蔽超大區段）
+        hot_by_region: dict[int, list[tuple[int, int]]] = {}
+        for anchor in anchors:
+            for idx, (base, size) in enumerate(search_regions):
+                if base <= anchor < base + size:
+                    w_start = max(base, (anchor - 0x2000000) & ~0xFFF)
+                    w_end = min(base + size, (anchor + 0x2000000 + 0xFFF) & ~0xFFF)
+                    hot_by_region.setdefault(idx, []).append((w_start, w_end))
+                    break
+
+        hot_intervals: list[tuple[int, int]] = []
+        merged_hot_by_region: dict[int, list[tuple[int, int]]] = {}
+        for idx, spans in hot_by_region.items():
+            spans.sort()
+            merged_spans: list[tuple[int, int]] = []
+            for s, e in spans:
+                if merged_spans and s <= merged_spans[-1][1]:
+                    merged_spans[-1] = (merged_spans[-1][0], max(merged_spans[-1][1], e))
+                else:
+                    merged_spans.append((s, e))
+            merged_hot_by_region[idx] = merged_spans
+            hot_intervals.extend(merged_spans)
+
+        # 第二階段：若熱區視窗皆未命中，備援掃描各區段尚未涵蓋的剩餘範圍（絕不截斷放棄同區段其餘記憶體）
+        fallback_intervals: list[tuple[int, int]] = []
+        for idx, (base, size) in enumerate(search_regions):
+            reg_end = base + size
+            covered = merged_hot_by_region.get(idx)
+            if not covered:
+                fallback_intervals.append((base, reg_end))
+                continue
+            cur = base
+            for s, e in covered:
+                if cur < s:
+                    fallback_intervals.append((cur, s))
+                cur = max(cur, e)
+            if cur < reg_end:
+                fallback_intervals.append((cur, reg_end))
+
         step_size = max(1, SCAN_CHUNK_SIZE - SCAN_CHUNK_OVERLAP)
         matched = 0
         min_tail = DRAFT_META_INTEREST_OFFSET + 1
+        addr_keys = addr_map.keys()
 
-        for base, size in ordered_regions:
-            scan_start = base
-            scan_end = base + size
-            if base <= anchor_addr < base + size:
-                scan_start = max(base, (anchor_addr - 0x2000000) & ~0xFFF)
-                scan_end = min(base + size, (anchor_addr + 0x2000000 + 0xFFF) & ~0xFFF)
-            off = scan_start - base
-            limit = scan_end - base
-            while off < limit and matched < len(addr_map):
-                rlen = min(SCAN_CHUNK_SIZE, limit - off)
-                buf = self._safe_read(base + off, rlen)
+        def _scan_interval(scan_start: int, scan_end: int) -> None:
+            nonlocal matched
+            cur_addr = scan_start
+            while cur_addr < scan_end and matched < len(addr_map):
+                rlen = min(SCAN_CHUNK_SIZE, scan_end - cur_addr)
+                buf = self._safe_read(cur_addr, rlen)
                 if buf and len(buf) >= min_tail:
                     buf_len = len(buf)
-                    # 以 8-byte 對齊快速比對指標表
-                    for pos in range(0, buf_len - min_tail, 8):
-                        ptr = struct.unpack_from("<Q", buf, pos)[0]
-                        target = addr_map.get(ptr)
-                        if target is None or target.draft_meta_addr != 0:
-                            continue
-                        tag = _u32(buf, pos + DRAFT_META_TAG_OFFSET)
-                        f_star = _u16(buf, pos + DRAFT_META_FUTURE_STAR_OFFSET)
-                        picked_byte = buf[pos + DRAFT_META_PICKED_ROUND_OFFSET]
-                        if (
-                            DRAFT_META_TAG_MIN <= tag <= DRAFT_META_TAG_MAX
-                            and 100 <= f_star <= 999
-                            and (picked_byte == DRAFT_META_UNPICKED_VALUE or 1 <= picked_byte <= 15)
-                        ):
-                            target.draft_meta_addr = base + off + pos
-                            target.draft_picked_round = (
-                                None if picked_byte == DRAFT_META_UNPICKED_VALUE else picked_byte
-                            )
-                            target.draft_future_star = f_star
-                            target.draft_attention = bool(
-                                buf[pos + DRAFT_META_TOURNAMENT_OFFSET] != 0
-                                or buf[pos + DRAFT_META_INTEREST_OFFSET] >= 16
-                            )
-                            matched += 1
-                            if matched >= len(addr_map):
-                                break
-                if off + rlen >= limit:
+                    n_q = (buf_len - min_tail) // 8 + 1
+                    qview = memoryview(buf)[: n_q * 8].cast("Q")
+                    if not addr_keys.isdisjoint(qview):
+                        for q_idx, ptr in enumerate(qview):
+                            target = addr_map.get(ptr)
+                            if target is None or target.draft_meta_addr != 0:
+                                continue
+                            pos = q_idx * 8
+                            tag = _u32(buf, pos + DRAFT_META_TAG_OFFSET)
+                            f_star = _u16(buf, pos + DRAFT_META_FUTURE_STAR_OFFSET)
+                            picked_byte = buf[pos + DRAFT_META_PICKED_ROUND_OFFSET]
+                            if (
+                                DRAFT_META_TAG_MIN <= tag <= DRAFT_META_TAG_MAX
+                                and 100 <= f_star <= 999
+                                and (picked_byte == DRAFT_META_UNPICKED_VALUE or 1 <= picked_byte <= 15)
+                            ):
+                                target.draft_meta_addr = cur_addr + pos
+                                target.draft_picked_round = (
+                                    None if picked_byte == DRAFT_META_UNPICKED_VALUE else picked_byte
+                                )
+                                target.draft_future_star = f_star
+                                target.draft_attention = bool(
+                                    buf[pos + DRAFT_META_TOURNAMENT_OFFSET] != 0
+                                    or buf[pos + DRAFT_META_INTEREST_OFFSET] >= 16
+                                )
+                                matched += 1
+                                if matched >= len(addr_map):
+                                    break
+                if cur_addr + rlen >= scan_end:
                     break
-                off += step_size
+                cur_addr += step_size
+
+        for scan_start, scan_end in hot_intervals:
+            _scan_interval(scan_start, scan_end)
             if matched > 0:
-                break
+                return matched
+
+        for scan_start, scan_end in fallback_intervals:
+            _scan_interval(scan_start, scan_end)
+            if matched > 0:
+                return matched
 
         return matched
 
@@ -2240,6 +2298,7 @@ class ProspiMemoryLoader:
         remaining: list[Player] = []
         removed: list[Player] = []
         checked_in_place = 0
+        meta_verified = 0
 
         for p in current_prospects:
             if p.address == 0:
@@ -2255,6 +2314,7 @@ class ProspiMemoryLoader:
                     and len(mraw) >= 0x10
                     and struct.unpack_from("<Q", mraw, 0)[0] == p.address + DRAFT_META_PTR_ADJUST
                 ):
+                    meta_verified += 1
                     picked_byte = mraw[DRAFT_META_PICKED_ROUND_OFFSET]
                     if picked_byte == DRAFT_META_UNPICKED_VALUE:
                         remaining.append(p)
@@ -2277,8 +2337,8 @@ class ProspiMemoryLoader:
             else:
                 removed.append(p)
 
-        # 若原地仍有有效新秀，代表陣列未搬移，直接回傳增量剔除結果
-        if remaining or checked_in_place == 0:
+        # 若原地仍有有效新秀或元資料指標仍有效，代表陣列未搬移，直接回傳增量剔除結果
+        if remaining or meta_verified > 0 or checked_in_place == 0:
             return remaining, removed
 
         # 全數原位址失效：可能遊戲重排陣列或已離開選秀畫面，重掃確認同屆交集

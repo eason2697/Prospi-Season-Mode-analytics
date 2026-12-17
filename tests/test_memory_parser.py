@@ -1022,6 +1022,97 @@ class TestMemoryParser(unittest.TestCase):
             self.assertEqual([p.name for p in removed], ["跨區未選三"])
             self.assertEqual(removed[0].draft_picked_round, 1)
 
+    def test_load_draft_pool_finds_meta_in_same_large_region_beyond_32mb_window(self) -> None:
+        """回歸測試：靜態複本叢集與即時選秀物件同在單一超大區段內且相距 > 32MB 時，仍須命中元資料表並正常同步。"""
+        from core.constants import (
+            DRAFT_META_FUTURE_STAR_OFFSET,
+            DRAFT_META_PICKED_ROUND_OFFSET,
+            DRAFT_META_PTR_ADJUST,
+            DRAFT_META_TAG_OFFSET,
+            DRAFT_META_UNPICKED_VALUE,
+            DRAFT_POOL_TEAM_ID,
+        )
+
+        # 單一 256MB 區段：低位 0x103000000 放 3 名靜態複本（成為 best_pool），
+        # 高位 0x10C000000（相距 144MB > ±32MB）放 2 名即時選秀物件與 0xA0 元資料表
+        reg_base = 0x100000000
+        reg_size = 0x10000000
+
+        static_base = 0x103000000
+        static_buf = bytearray(0x10000)
+
+        live_base = 0x10C000000
+        live_buf = bytearray(0x20000)
+
+        def write_prospect(buf: bytearray, off: int, name: str, birth_year: int) -> None:
+            buf[off + 0x30 : off + 0x54] = _make_valid_pitch_block()
+            nb = name.encode("utf-8") + b"\x00"
+            buf[off + 0x914 : off + 0x914 + len(nb)] = nb
+            buf[off + 0xA16] = DRAFT_POOL_TEAM_ID
+            buf[off + 0xA17] = DRAFT_POOL_TEAM_ID
+            struct.pack_into("<H", buf, off + 0xA18, birth_year)
+            struct.pack_into("<H", buf, off + 0xA30, 0 << 3)
+
+        # 靜態複本有 3 人（比即時叢集人數多，確保 best_pool 會選到靜態複本）
+        write_prospect(static_buf, 0x1000, "即時新秀甲", 2004)
+        write_prospect(static_buf, 0x4000, "即時新秀乙", 2005)
+        write_prospect(static_buf, 0x7000, "靜態多餘丙", 2003)
+
+        # 即時物件在 144MB 之外（同一個 256MB 區段內）
+        live_p1_addr = live_base + 0x4000
+        live_p2_addr = live_base + 0x8000
+        write_prospect(live_buf, 0x4000, "即時新秀甲", 2004)
+        write_prospect(live_buf, 0x8000, "即時新秀乙", 2005)
+
+        # 0xA0 元資料表位於即時物件旁 (0x10C001000)，其中乙已於第 1 輪被挑走
+        meta_specs = [
+            (0x1000, live_p1_addr, DRAFT_META_UNPICKED_VALUE, 430, 5),
+            (0x10A0, live_p2_addr, 1, 480, 5),
+        ]
+        for m_off, p_addr, picked_val, f_star, tag_val in meta_specs:
+            struct.pack_into("<Q", live_buf, m_off, p_addr + DRAFT_META_PTR_ADJUST)
+            live_buf[m_off + DRAFT_META_PICKED_ROUND_OFFSET] = picked_val
+            struct.pack_into("<H", live_buf, m_off + DRAFT_META_FUTURE_STAR_OFFSET, f_star)
+            struct.pack_into("<I", live_buf, m_off + DRAFT_META_TAG_OFFSET, tag_val)
+
+        loader = ProspiMemoryLoader()
+        loader._pm = type("DummyPM", (), {"process_id": 7777})()
+
+        def fake_safe_read(addr: int, size: int):
+            end = addr + size
+            # 檢查是否與 static_buf 或 live_buf 重疊；未重疊區塊回傳 None 加速稀疏掃描
+            for b_base, buf in ((static_base, static_buf), (live_base, live_buf)):
+                b_end = b_base + len(buf)
+                if addr < b_end and end > b_base:
+                    out = bytearray(size)
+                    ov_s = max(addr, b_base)
+                    ov_e = min(end, b_end)
+                    out[ov_s - addr : ov_e - addr] = buf[ov_s - b_base : ov_e - b_base]
+                    return bytes(out)
+            return None
+
+        with (
+            patch.object(
+                loader,
+                "_iter_writable_regions",
+                return_value=[(reg_base, reg_size)],
+            ),
+            patch.object(loader, "_safe_read", side_effect=fake_safe_read),
+        ):
+            pool = loader.load_draft_pool(season_year=2025)
+            # 應命中 live_buf 元資料表、排除已指名「即時新秀乙」與靜態複本，僅保留未指名的「即時新秀甲」
+            self.assertEqual([p.name for p in pool], ["即時新秀甲"])
+            self.assertEqual(pool[0].address, live_p1_addr)
+            self.assertEqual(pool[0].draft_meta_addr, live_base + 0x1000)
+            self.assertEqual(pool[0].draft_future_star, 430)
+
+            # 模擬「即時新秀甲」在第 2 輪被選走 -> sync_draft_pool 立即偵測並刪去
+            live_buf[0x1000 + DRAFT_META_PICKED_ROUND_OFFSET] = 2
+            remaining, removed = loader.sync_draft_pool(pool, season_year=2025)
+            self.assertEqual(remaining, [])
+            self.assertEqual([p.name for p in removed], ["即時新秀甲"])
+            self.assertEqual(removed[0].draft_picked_round, 2)
+
     def test_growth_curve_and_stage_parsing(self) -> None:
         from core.constants import (
             LIVE_STAR_GROWTH_F1_OFFSET,
