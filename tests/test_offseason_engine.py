@@ -614,6 +614,139 @@ class TestOffseasonEngine(unittest.TestCase):
         self.assertEqual(parse_table_sort_key("bonus", "5千萬級"), 5_000.0)
         self.assertEqual(parse_table_sort_key("bonus", "3千萬級"), 3_000.0)
 
+    def test_drafted_picks_update_urgent_needs_single_slot_and_pitchers(self) -> None:
+        from core.offseason_engine import DraftPick, detect_team_gaps
+
+        old_3b = self._make_batter("老三壘", pos="3B", birth_year=1995, star=310, field_val=50)
+        old_ss = self._make_batter("老游擊", pos="SS", birth_year=1995, star=340, field_val=60)
+        old_sp = Player(
+            name="老王牌", team_id=1, main_position="P", is_first_team=True,
+            birth_year=1995, velocity=146, stamina=72, actual_star=310,
+            pitch_slots=[PitchSlot(0, 45, 4), PitchSlot(4, 42, 4)],
+            pitcher_aptitude={"SP": "◎", "MR": "-", "CL": "-"},
+        )
+        classify_player(old_sp)
+        roster = [old_3b, old_ss, old_sp]
+
+        pick_3b = self._make_batter("一巡三壘", team_id=57, pos="3B", birth_year=2011, star=240, ceilings=[])
+        other_3b = self._make_batter("重複三壘", team_id=57, pos="3B", birth_year=2010, star=260, ceilings=[])
+        util_3b_ss = self._make_batter("內野工具", team_id=57, pos="3B", birth_year=2010, star=255, ceilings=[])
+        util_3b_ss.fielding = {"3B": 62, "SS": 58}
+
+        # 未選秀前：3B 與 SS 皆為急迫缺口
+        before = build_draft_board(roster, season_year=2030, prospect_pool=[other_3b, util_3b_ss])
+        self.assertIn("3B", before.urgent_positions)
+        self.assertIn("SS", before.urgent_positions)
+        before_by_name = {f.player.name: f for f in before.prospects}
+        self.assertTrue(before_by_name["重複三壘"].is_urgent_fit)
+        self.assertEqual(before_by_name["重複三壘"].tag, "[Urgent Fit]")
+
+        # 本隊選入 1 名 3B 後：3B 立即解除急迫、另一名純 3B 改標「本屆已補」、工具人改配對至仍急迫的 SS
+        after = build_draft_board(
+            roster,
+            season_year=2030,
+            prospect_pool=[other_3b, util_3b_ss],
+            drafted_picks=[DraftPick(player=pick_3b, position="3B", round_num=1)],
+        )
+        self.assertNotIn("3B", after.urgent_positions)
+        self.assertIn("SS", after.urgent_positions)
+        gap_3b = next(g for g in after.gaps if g.position == "3B")
+        self.assertEqual(gap_3b.drafted_count, 1)
+        self.assertEqual(gap_3b.drafted_names, ["一巡三壘"])
+        self.assertEqual(gap_3b.young_successor_count, 1)
+        self.assertIn("本屆已選1人(一巡三壘)", gap_3b.reason)
+        self.assertFalse(gap_3b.is_urgent)
+
+        after_by_name = {f.player.name: f for f in after.prospects}
+        self.assertFalse(after_by_name["重複三壘"].is_urgent_fit)
+        self.assertEqual(after_by_name["重複三壘"].tag, "本屆已補")
+        self.assertEqual(after_by_name["內野工具"].matched_position, "SS")
+        self.assertTrue(after_by_name["內野工具"].is_urgent_fit)
+
+        # 多槽位 SP：選 1 人降低急迫度，選滿 2 人必解除急迫
+        sp_before = next(g for g in detect_team_gaps(roster, season_year=2030) if g.position == "SP")
+        sp_pick1 = Player(name="先發一巡", team_id=57, main_position="P", birth_year=2011, stamina=70, actual_star=250)
+        sp_pick2 = Player(name="先發二巡", team_id=57, main_position="P", birth_year=2010, stamina=68, actual_star=245)
+        classify_player(sp_pick1)
+        classify_player(sp_pick2)
+        sp_after1 = next(
+            g for g in detect_team_gaps(roster, season_year=2030, drafted_picks=[DraftPick(sp_pick1, "SP", 1)])
+            if g.position == "SP"
+        )
+        sp_after2 = next(
+            g for g in detect_team_gaps(
+                roster,
+                season_year=2030,
+                drafted_picks=[DraftPick(sp_pick1, "SP", 1), DraftPick(sp_pick2, "SP", 2)],
+            )
+            if g.position == "SP"
+        )
+        self.assertLess(sp_after1.urgency_score, sp_before.urgency_score)
+        self.assertFalse(sp_after2.is_urgent)
+        self.assertEqual(sp_after2.drafted_count, 2)
+
+        # 若該球員已入隊於 team_players，不可重複計算
+        joined = self._make_batter("一巡三壘", team_id=1, pos="3B", birth_year=2011, star=260, ceilings=[75] * 8)
+        dedup_gap = next(
+            g for g in detect_team_gaps(
+                roster + [joined],
+                season_year=2030,
+                drafted_picks=[DraftPick(player=pick_3b, position="3B", round_num=1)],
+            )
+            if g.position == "3B"
+        )
+        self.assertEqual(dedup_gap.drafted_count, 0)
+
+    def test_scouting_view_draft_picks_ui_workflow(self) -> None:
+        import tkinter as tk
+        from ui.offseason_views import ScoutingRadarView
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            view = ScoutingRadarView(root, on_inspect_player=lambda _p: None)
+            old_3b = self._make_batter("老三壘", team_id=1, pos="3B", birth_year=1995, star=310, field_val=50)
+            old_ss = self._make_batter("老游擊", team_id=1, pos="SS", birth_year=1995, star=340, field_val=60)
+            p1 = self._make_batter("指名三壘", team_id=57, pos="3B", birth_year=2011, star=270, ceilings=[])
+            p1.fielding = {"3B": 65, "SS": 55}
+            p2 = self._make_batter("他隊選走", team_id=57, pos="CF", birth_year=2011, star=265, ceilings=[])
+            p2.draft_picked_round = 1
+            p3 = self._make_batter("剩餘三壘", team_id=57, pos="3B", birth_year=2010, star=260, ceilings=[])
+
+            view.update_data(
+                [old_3b, old_ss],
+                selected_team_id=1,
+                season_year=2030,
+                league_ctx=LeagueContext(),
+            )
+            view.set_draft_pool([p1, p2, p3])
+            self.assertEqual(len(view._picked_tree.tree.get_children()), 0)
+            self.assertEqual(len(view._draft_tree.tree.get_children()), 3)
+
+            # 選入本隊 -> 移出候選池、加入已選名單、3B 急迫度更新
+            view._add_my_draft_pick(p1, preferred_pos="3B")
+            self.assertEqual(len(view._my_draft_picks), 1)
+            self.assertEqual(len(view._picked_tree.tree.get_children()), 1)
+            self.assertEqual(len(view._draft_tree.tree.get_children()), 2)
+            self.assertIn("3B×1", view._picked_header_lbl.cget("text"))
+
+            # 切換培養守位 3B -> SS
+            view._change_my_draft_pick_position(p1, "SS")
+            self.assertEqual(view._my_draft_picks[0].position, "SS")
+            self.assertIn("SS×1", view._picked_header_lbl.cget("text"))
+
+            # 背景同步移出 p2 -> 自動記錄到可認領清單
+            view.apply_draft_sync([p1, p3], [p2])
+            self.assertEqual([p.name for p in view._removed_draft_prospects], ["他隊選走"])
+
+            # 撤銷指名 p1 -> 回到候選池
+            view._remove_my_draft_pick(p1)
+            self.assertEqual(len(view._my_draft_picks), 0)
+            self.assertEqual(len(view._picked_tree.tree.get_children()), 0)
+            self.assertEqual(len(view._draft_tree.tree.get_children()), 2)
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

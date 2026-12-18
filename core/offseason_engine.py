@@ -304,6 +304,73 @@ def evaluate_contracts(
 
 
 @dataclass(slots=True)
+class DraftPick:
+    """本屆選秀會議我隊已指名之新秀記錄（用於即時扣除重覆守位急迫度、避免若手搶育成機會）。"""
+
+    player: Player
+    position: str
+    round_num: Optional[int] = None
+
+
+DRAFT_GAP_SLOTS: tuple[str, ...] = FIELDING_POSITIONS + ("SP", "RP", "CL")
+DRAFT_MULTI_SLOT_POSITIONS: frozenset[str] = frozenset({"SP", "RP"})
+
+
+def get_draft_pick_candidate_positions(player: Player) -> list[str]:
+    """回傳該選秀新秀可合理計入之守位/投手角色清單（按適性排序）。"""
+    cands: list[str] = []
+    if player.category in (PlayerCategory.PITCHER, PlayerCategory.TWO_WAY):
+        sp_score, rp_score = compute_pitcher_role_scores(player)
+        apt = player.pitcher_aptitude or {}
+        pitch_cands: list[tuple[float, str]] = []
+        if apt.get("SP") in ("◎", "○") or player.stamina >= 60 or player.pitcher_role == PitcherRole.SP:
+            pitch_cands.append((sp_score, "SP"))
+        if apt.get("MR") in ("◎", "○") or player.recovery >= 60 or player.pitcher_role in (PitcherRole.RP, PitcherRole.SU):
+            pitch_cands.append((rp_score, "RP"))
+        if apt.get("CL") in ("◎", "○") or player.pitcher_role == PitcherRole.CL:
+            cl_bonus = 6.0 if apt.get("CL") == "◎" else -4.0
+            pitch_cands.append((rp_score + cl_bonus, "CL"))
+        if not pitch_cands:
+            pitch_cands.append((sp_score, "SP") if sp_score >= rp_score else (rp_score, "RP"))
+        pitch_cands.sort(key=lambda item: item[0], reverse=True)
+        for _, pos in pitch_cands:
+            if pos not in cands:
+                cands.append(pos)
+
+    if player.category in (PlayerCategory.BATTER, PlayerCategory.TWO_WAY):
+        if player.main_position in FIELDING_POSITIONS and player.main_position not in cands:
+            cands.append(player.main_position)
+        sec = sorted(
+            ((pos, val) for pos, val in player.fielding.items() if pos in FIELDING_POSITIONS and val >= 40),
+            key=lambda x: x[1],
+            reverse=True,
+        )
+        for pos, _ in sec:
+            if pos not in cands:
+                cands.append(pos)
+
+    if not cands:
+        fallback = _player_role_key(player)
+        if fallback == "SU":
+            fallback = "RP"
+        if fallback in DRAFT_GAP_SLOTS:
+            cands.append(fallback)
+        else:
+            cands.append("RP" if player.main_position == "P" else "1B")
+    return cands
+
+
+def infer_draft_pick_position(
+    player: Player,
+    preferred_pos: Optional[str] = None,
+) -> str:
+    """推斷選秀指名新秀應計入之守位/角色槽位（優先採用畫面顯示的 preferred_pos）。"""
+    if preferred_pos in DRAFT_GAP_SLOTS:
+        return preferred_pos
+    return get_draft_pick_candidate_positions(player)[0]
+
+
+@dataclass(slots=True)
 class PositionGap:
     position: str
     label_zh: str
@@ -313,6 +380,8 @@ class PositionGap:
     starter_age: int
     young_successor_count: int
     reason: str
+    drafted_count: int = 0
+    drafted_names: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -497,11 +566,32 @@ def detect_team_gaps(
     team_players: list[Player],
     season_year: int = DEFAULT_SEASON_YEAR,
     depth_chart: Optional[dict[str, PositionDepth]] = None,
+    drafted_picks: Optional[list[DraftPick]] = None,
 ) -> list[PositionGap]:
-    """掃描球隊 Depth Chart，找出高齡斷層與深度不足的急迫補強守位。"""
+    """掃描球隊 Depth Chart，找出高齡斷層與深度不足的急迫補強守位。
+
+    若傳入本屆選秀已指名名單 ``drafted_picks``，會自動將已選新秀計入該守位的年輕接班與深度，
+    並對已補位之單一守位（或已選 ≥2 人之 SP/RP）主動調降急迫度與解除 Urgent 判定，
+    避免玩家重覆選同守位而擠壓若手二軍出賽與 +經驗 機會。
+    """
     if depth_chart is None:
         depth_chart = build_team_depth_chart(team_players)
-    check_slots = FIELDING_POSITIONS + ("SP", "RP", "CL")
+
+    existing_keys = {(p.name, p.birth_year) for p in team_players}
+    existing_uids = {p.player_uid for p in team_players if p.player_uid != 0}
+    picks_by_pos: dict[str, list[DraftPick]] = {}
+    seen_pick_keys: set[tuple[str, int]] = set()
+    for pk in drafted_picks or []:
+        key = (pk.player.name, pk.player.birth_year)
+        if key in seen_pick_keys:
+            continue
+        if key in existing_keys or (pk.player.player_uid != 0 and pk.player.player_uid in existing_uids):
+            continue
+        seen_pick_keys.add(key)
+        slot = infer_draft_pick_position(pk.player, preferred_pos=pk.position)
+        picks_by_pos.setdefault(slot, []).append(pk)
+
+    check_slots = DRAFT_GAP_SLOTS
     gaps: list[PositionGap] = []
 
     for pos in check_slots:
@@ -524,8 +614,20 @@ def detect_team_gaps(
                 if has_apt and (p.sort_star >= 250 or (p.growth_ceiling or 0) >= 68):
                     young_succ += 1
 
+        pos_picks = picks_by_pos.get(pos, [])
+        drafted_count = len(pos_picks)
+        drafted_names = [pk.player.name for pk in pos_picks]
+        effective_young_succ = young_succ + drafted_count
+        effective_total_count = depth.total_count + drafted_count
+
         score = 20
         reasons: list[str] = []
+        if drafted_count > 0:
+            names_preview = "、".join(drafted_names[:2])
+            if drafted_count > 2:
+                names_preview += f" 等{drafted_count}人"
+            reasons.append(f"本屆已選{drafted_count}人({names_preview})")
+
         if starter is None:
             score += 65
             reasons.append("一軍主力從缺")
@@ -543,16 +645,27 @@ def detect_team_gaps(
                 score += 15
                 reasons.append(f"主力星等偏低(★{starter.player.sort_star})")
 
-        if young_succ == 0:
+        if effective_young_succ == 0:
             score += 25
             reasons.append("無 ≤24歲接班人")
-        elif young_succ == 1 and s_age >= 30:
+        elif effective_young_succ == 1 and s_age >= 30:
             score += 10
             reasons.append("年輕接班僅 1 人")
 
-        if depth.total_count <= 2:
+        if effective_total_count <= 2:
             score += 15
-            reasons.append(f"全隊深度僅 {depth.total_count} 人")
+            reasons.append(f"全隊深度僅 {effective_total_count} 人")
+
+        if drafted_count > 0:
+            if pos in DRAFT_MULTI_SLOT_POSITIONS:
+                # 先發/中繼有多個輪值名額：每選 1 人扣 20 分，已選滿 2 人則解除急迫避免重覆搶出賽機會
+                score = max(0, score - 20 * drafted_count)
+                if drafted_count >= 2:
+                    score = min(score, 55)
+            else:
+                # 單一先發守位 (C..RF, CL)：已選 1 人即解除本屆 Urgent，避免若手互搶二軍打席/經驗
+                score = max(0, score - 35 * drafted_count)
+                score = min(score, 55)
 
         score = min(100, score)
         is_urgent = score >= 60
@@ -564,8 +677,10 @@ def detect_team_gaps(
                 is_urgent=is_urgent,
                 starter_name=s_name,
                 starter_age=s_age,
-                young_successor_count=young_succ,
+                young_successor_count=effective_young_succ,
                 reason="、".join(reasons) if reasons else "世代交替健康",
+                drafted_count=drafted_count,
+                drafted_names=drafted_names,
             )
         )
 
@@ -578,9 +693,15 @@ def build_draft_board(
     season_year: int = DEFAULT_SEASON_YEAR,
     prospect_pool: Optional[list[Player]] = None,
     depth_chart: Optional[dict[str, PositionDepth]] = None,
+    drafted_picks: Optional[list[DraftPick]] = None,
 ) -> DraftBoardReport:
-    """整合球隊斷層缺口與新秀/選秀候選池，自動標記 [Urgent Fit]。"""
-    gaps = detect_team_gaps(team_players, season_year=season_year, depth_chart=depth_chart)
+    """整合球隊斷層缺口與新秀/選秀候選池，自動標記 [Urgent Fit]（並即時反映本屆已選名單）。"""
+    gaps = detect_team_gaps(
+        team_players,
+        season_year=season_year,
+        depth_chart=depth_chart,
+        drafted_picks=drafted_picks,
+    )
     gap_map = {g.position: g for g in gaps}
     urgent_set = {g.position for g in gaps if g.is_urgent}
 
@@ -667,13 +788,20 @@ def build_draft_board(
             has_attention=p.draft_attention,
         )
 
+        if is_urgent:
+            fit_tag = "[Urgent Fit]"
+        elif gap is not None and gap.drafted_count > 0:
+            fit_tag = "本屆已補"
+        else:
+            fit_tag = "深度儲備"
+
         fits.append(
             DraftProspectFit(
                 player=p,
                 matched_position=best_pos,
                 is_urgent_fit=is_urgent,
                 fit_score=fit_score,
-                tag="[Urgent Fit]" if is_urgent else "深度儲備",
+                tag=fit_tag,
                 age=p.age(season_year),
                 star=true_star,
                 ceiling=p.growth_ceiling,

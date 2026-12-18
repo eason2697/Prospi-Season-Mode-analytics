@@ -18,8 +18,11 @@ from core.offseason_engine import (
     DRAFT_SALARY_TIERS,
     FOREIGN_SCOUT_MODE_FARM,
     FOREIGN_SCOUT_MODE_IMMEDIATE,
+    DraftPick,
     build_draft_board,
     build_protection_list,
+    compute_draft_potential,
+    compute_draft_true_star,
     evaluate_contracts,
     evaluate_fa_targets,
     evaluate_foreign_scout_pool,
@@ -27,6 +30,8 @@ from core.offseason_engine import (
     filter_drafted_prospects,
     format_salary_jp,
     generate_spring_camp_plans,
+    get_draft_pick_candidate_positions,
+    infer_draft_pick_position,
     match_draft_position_group,
     recommend_compensation_steals,
 )
@@ -62,7 +67,7 @@ _RE_METRIC = re.compile(r"(?:wRC\+|FIP|球速|長打)\s*([+-]?\d+(?:\.\d+)?)")
 _RE_GRADE_NUM = re.compile(r"^[SABCDEFG]\s*(\d+)")
 _RE_NUM = re.compile(r"^[~★#P]?([+-]?\d[\d,]*(?:\.\d+)?)")
 
-_ASC_DEFAULT_COLS = frozenset({"squad", "name", "role", "pos", "age", "tenure", "rank", "rk", "prio"})
+_ASC_DEFAULT_COLS = frozenset({"squad", "name", "role", "pos", "age", "tenure", "rank", "rk", "prio", "pick"})
 
 
 def parse_table_sort_key(col_id: str, text: str) -> Optional[Any]:
@@ -98,7 +103,7 @@ def parse_table_sort_key(col_id: str, text: str) -> Optional[Any]:
     # 年齡 / 星等 / 順位 / 分數 / 淨升級 / 選秀個別能力等數值欄
     if col_id in {
         "age", "tenure", "star", "ceil", "rank", "rk", "score", "urg", "succ", "fit",
-        "delta", "headroom", "prio",
+        "delta", "headroom", "prio", "pick", "picked",
         "vel", "sta", "rec", "pitches", "con", "pwr", "spd", "arm", "fld",
     }:
         m = _RE_NUM.match(s)
@@ -782,6 +787,9 @@ class ScoutingRadarView(ctk.CTkFrame):
         self._draft_pool: list[Player] = []
         self._draft_removed_count: int = 0
         self._manual_drafted_keys: set[tuple[str, int]] = set()
+        self._my_draft_picks: list[DraftPick] = []
+        self._removed_draft_prospects: list[Player] = []
+        self._draft_fit_pos_map: dict[tuple[str, int], str] = {}
         self._draft_sync_after_id: Optional[str] = None
         self._market_pool: list[Player] = []
         self._free_agent_pool: list[Player] = []
@@ -902,26 +910,84 @@ class ScoutingRadarView(ctk.CTkFrame):
             command=self._refresh_draft,
         ).pack(side="right", padx=(0, 10), pady=7)
 
-        split = ResizableSplitPane(parent, orient="horizontal", initial_ratio=0.29)
+        split = ResizableSplitPane(parent, orient="horizontal", initial_ratio=0.31)
         split.pack(fill="both", expand=True)
 
-        # 左側：本隊守位斷層診斷
-        left = ctk.CTkFrame(split, fg_color=BG_PANEL, corner_radius=8)
-        split.add(left, minsize=200, stretch="always")
-        ctk.CTkLabel(
+        # 左側上下分割：上「本屆已選名單」、下「本隊 Depth Chart 斷層急迫度」
+        left_split = ResizableSplitPane(split, orient="vertical", initial_ratio=0.38)
+        split.add(left_split, minsize=220, stretch="always")
+
+        # 左上：本屆已選名單（避免重複選位、即時回扣急迫度）
+        picked_box = ctk.CTkFrame(left_split, fg_color=BG_PANEL, corner_radius=8)
+        left_split.add(picked_box, minsize=120, stretch="always")
+
+        picked_hdr = ctk.CTkFrame(picked_box, fg_color="transparent")
+        picked_hdr.pack(fill="x", padx=10, pady=(7, 4))
+
+        self._picked_header_lbl = ctk.CTkLabel(
+            picked_hdr,
+            text="本屆已選名單 (0 人)",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color="#34d399",
+            anchor="w",
+        )
+        self._picked_header_lbl.pack(side="left", fill="x", expand=True)
+
+        self._clear_picks_btn = ctk.CTkButton(
+            picked_hdr,
+            text="清空",
+            width=44,
+            height=24,
+            fg_color=BG_CARD,
+            hover_color="#334155",
+            font=ctk.CTkFont(size=11),
+            command=self._clear_my_draft_picks,
+        )
+        self._clear_picks_btn.pack(side="right", padx=(4, 0))
+
+        self._claim_removed_btn = ctk.CTkButton(
+            picked_hdr,
+            text="認領已挑走",
+            width=76,
+            height=24,
+            fg_color=BG_CARD,
+            hover_color="#334155",
+            font=ctk.CTkFont(size=11),
+            command=self._open_claim_removed_menu,
+        )
+        self._claim_removed_btn.pack(side="right")
+
+        p_cols = [
+            ("pick", "順位", 42, "center"),
+            ("pos", "守位", 44, "center"),
+            ("name", "已選球員", 96, "w"),
+            ("age", "齡", 34, "center"),
+            ("star", "真實★", 48, "e"),
+            ("ceil", "未來★", 50, "e"),
+        ]
+        self._picked_tree = _SimplePlayerTree(picked_box, p_cols, on_inspect=self._on_inspect)
+        self._picked_tree.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self._picked_tree.tree.bind("<Button-3>", self._on_picked_right_click)
+
+        # 左下：本隊守位斷層診斷（自動計入本屆已選名單）
+        left = ctk.CTkFrame(left_split, fg_color=BG_PANEL, corner_radius=8)
+        left_split.add(left, minsize=160, stretch="always")
+        self._gap_header_lbl = ctk.CTkLabel(
             left,
             text="本隊 Depth Chart 斷層急迫度",
             font=ctk.CTkFont(size=13, weight="bold"),
             text_color=FG_TEXT,
             anchor="w",
-        ).pack(fill="x", padx=10, pady=8)
+        )
+        self._gap_header_lbl.pack(fill="x", padx=10, pady=(7, 4))
 
         g_cols = [
             ("pos", "守位", 54, "center"),
-            ("urg", "急迫", 48, "center"),
-            ("starter", "現主力", 86, "w"),
-            ("age", "年齡", 42, "center"),
-            ("succ", "≤24", 44, "center"),
+            ("urg", "急迫", 44, "center"),
+            ("picked", "已選", 38, "center"),
+            ("starter", "現主力", 80, "w"),
+            ("age", "齡", 36, "center"),
+            ("succ", "≤24", 42, "center"),
             ("reason", "斷層診斷", 136, "w"),
         ]
         self._gap_tree = _SimplePlayerTree(left, g_cols)
@@ -930,13 +996,28 @@ class ScoutingRadarView(ctk.CTkFrame):
         # 右側：140人選秀會議總覽表（支援點擊表頭排序）
         right = ctk.CTkFrame(split, fg_color=BG_PANEL, corner_radius=8)
         split.add(right, minsize=300, stretch="always")
+
+        right_hdr = ctk.CTkFrame(right, fg_color="transparent")
+        right_hdr.pack(fill="x", padx=10, pady=(7, 4))
         ctk.CTkLabel(
-            right,
-            text="選秀候選池（點擊表頭排序 · 雙擊檢視真實能力 · 右鍵可手動標記已挑走）",
+            right_hdr,
+            text="選秀候選池（雙擊檢視 · 右鍵或按「選入本隊」自動更新急迫度）",
             font=ctk.CTkFont(size=13, weight="bold"),
             text_color=FG_TEXT,
             anchor="w",
-        ).pack(fill="x", padx=10, pady=8)
+        ).pack(side="left", fill="x", expand=True)
+
+        self._draft_pick_btn = ctk.CTkButton(
+            right_hdr,
+            text="選入本隊 (+)",
+            width=92,
+            height=26,
+            fg_color="#059669",
+            hover_color="#047857",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=self._draft_selected_prospect,
+        )
+        self._draft_pick_btn.pack(side="right")
 
         d_cols = [
             ("tag", "適配", 84, "center"),
@@ -996,14 +1077,171 @@ class ScoutingRadarView(ctk.CTkFrame):
         self._on_sync_draft_pool(list(self._draft_pool))
         self._schedule_draft_sync()
 
+    def _my_draft_pick_keys(self) -> set[tuple[str, int]]:
+        return {(pk.player.name, pk.player.birth_year) for pk in self._my_draft_picks}
+
+    def _record_removed_prospect(self, player: Player) -> None:
+        key = (player.name, player.birth_year)
+        if key in self._my_draft_pick_keys():
+            return
+        self._removed_draft_prospects = [
+            p for p in self._removed_draft_prospects if (p.name, p.birth_year) != key
+        ]
+        self._removed_draft_prospects.insert(0, player)
+        if len(self._removed_draft_prospects) > 60:
+            self._removed_draft_prospects = self._removed_draft_prospects[:60]
+
+    def _draft_selected_prospect(self) -> None:
+        sel = self._draft_tree.tree.selection()
+        if not sel:
+            return
+        player = self._draft_tree._item_player.get(sel[0])
+        if player is None:
+            return
+        pref_pos = self._draft_fit_pos_map.get((player.name, player.birth_year))
+        self._add_my_draft_pick(player, preferred_pos=pref_pos)
+
+    def _add_my_draft_pick(
+        self,
+        player: Player,
+        preferred_pos: Optional[str] = None,
+    ) -> None:
+        key = (player.name, player.birth_year)
+        if key in self._my_draft_pick_keys():
+            return
+        pos = infer_draft_pick_position(player, preferred_pos=preferred_pos)
+        round_num = (
+            player.draft_picked_round
+            if player.draft_picked_round is not None
+            else len(self._my_draft_picks) + 1
+        )
+        self._my_draft_picks.append(DraftPick(player=player, position=pos, round_num=round_num))
+        self._manual_drafted_keys.discard(key)
+        self._removed_draft_prospects = [
+            p for p in self._removed_draft_prospects if (p.name, p.birth_year) != key
+        ]
+        self._update_draft_status_label()
+        self._refresh_draft()
+
+    def _remove_my_draft_pick(self, player: Player) -> None:
+        key = (player.name, player.birth_year)
+        kept: list[DraftPick] = []
+        removed_pick: Optional[DraftPick] = None
+        for pk in self._my_draft_picks:
+            if (pk.player.name, pk.player.birth_year) == key and removed_pick is None:
+                removed_pick = pk
+            else:
+                kept.append(pk)
+        if removed_pick is None:
+            return
+        self._my_draft_picks = kept
+        # 若該新秀已被遊戲自動同步移除出候選池，保留於可認領清單以便誤刪復原
+        in_pool = any((p.name, p.birth_year) == key for p in self._draft_pool)
+        if self._draft_pool and not in_pool:
+            self._record_removed_prospect(removed_pick.player)
+        self._update_draft_status_label()
+        self._refresh_draft()
+
+    def _change_my_draft_pick_position(self, player: Player, new_pos: str) -> None:
+        key = (player.name, player.birth_year)
+        changed = False
+        for pk in self._my_draft_picks:
+            if (pk.player.name, pk.player.birth_year) == key:
+                if pk.position != new_pos:
+                    pk.position = new_pos
+                    changed = True
+                break
+        if changed:
+            self._refresh_draft()
+
+    def _clear_my_draft_picks(self) -> None:
+        if not self._my_draft_picks:
+            return
+        pool_keys = {(p.name, p.birth_year) for p in self._draft_pool}
+        for pk in self._my_draft_picks:
+            key = (pk.player.name, pk.player.birth_year)
+            if self._draft_pool and key not in pool_keys:
+                self._removed_draft_prospects.insert(0, pk.player)
+        self._my_draft_picks.clear()
+        self._update_draft_status_label()
+        self._refresh_draft()
+
+    def _open_claim_removed_menu(self) -> None:
+        menu = tk.Menu(self, tearoff=0)
+        if not self._removed_draft_prospects:
+            menu.add_command(
+                label="尚無剛被挑走的新秀（可先於右側右鍵「選入本隊」）",
+                state="disabled",
+            )
+        else:
+            for p in self._removed_draft_prospects[:20]:
+                pos = infer_draft_pick_position(p)
+                rd = f"第{p.draft_picked_round}輪 " if p.draft_picked_round is not None else ""
+                star = compute_draft_true_star(p)
+                menu.add_command(
+                    label=f"{rd}{p.name} ({pos} · ★{star})",
+                    command=lambda player=p, position=pos: self._add_my_draft_pick(player, preferred_pos=position),
+                )
+        try:
+            x = self._claim_removed_btn.winfo_rootx()
+            y = self._claim_removed_btn.winfo_rooty() + self._claim_removed_btn.winfo_height()
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _on_picked_right_click(self, event: tk.Event) -> None:
+        iid = self._picked_tree.tree.identify_row(event.y)
+        menu = tk.Menu(self, tearoff=0)
+        if iid and iid in self._picked_tree._item_player:
+            player = self._picked_tree._item_player[iid]
+            self._picked_tree.tree.selection_set(iid)
+            key = (player.name, player.birth_year)
+            cur_pick = next(
+                (pk for pk in self._my_draft_picks if (pk.player.name, pk.player.birth_year) == key),
+                None,
+            )
+            cands = get_draft_pick_candidate_positions(player)
+            if cur_pick is not None and len(cands) > 1:
+                pos_menu = tk.Menu(menu, tearoff=0)
+                for pos in cands:
+                    mark = "✓ " if pos == cur_pick.position else "   "
+                    pos_menu.add_command(
+                        label=f"{mark}{pos}",
+                        command=lambda p=player, np=pos: self._change_my_draft_pick_position(p, np),
+                    )
+                menu.add_cascade(label=f"切換培養守位（目前：{cur_pick.position}）", menu=pos_menu)
+                menu.add_separator()
+            menu.add_command(
+                label=f"撤銷指名「{player.name}」",
+                command=lambda p=player: self._remove_my_draft_pick(p),
+            )
+        if self._my_draft_picks:
+            if menu.index("end") is not None:
+                menu.add_separator()
+            menu.add_command(
+                label=f"清空本屆已選名單 ({len(self._my_draft_picks)} 人)",
+                command=self._clear_my_draft_picks,
+            )
+        if menu.index("end") is not None:
+            try:
+                menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                menu.grab_release()
+
     def _on_draft_right_click(self, event: tk.Event) -> None:
         iid = self._draft_tree.tree.identify_row(event.y)
         menu = tk.Menu(self, tearoff=0)
         if iid and iid in self._draft_tree._item_player:
             player = self._draft_tree._item_player[iid]
             self._draft_tree.tree.selection_set(iid)
+            pref_pos = self._draft_fit_pos_map.get((player.name, player.birth_year))
+            disp_pos = infer_draft_pick_position(player, preferred_pos=pref_pos)
             menu.add_command(
-                label=f"標記「{player.name}」為已被挑走（刪去）",
+                label=f"選入本隊：「{player.name}」({disp_pos})（自動更新急迫度）",
+                command=lambda p=player, pos=disp_pos: self._add_my_draft_pick(p, preferred_pos=pos),
+            )
+            menu.add_command(
+                label=f"標記「{player.name}」為他隊挑走（刪去）",
                 command=lambda p=player: self._mark_prospect_drafted(p),
             )
         if self._manual_drafted_keys:
@@ -1021,31 +1259,49 @@ class ScoutingRadarView(ctk.CTkFrame):
 
     def _mark_prospect_drafted(self, player: Player) -> None:
         self._manual_drafted_keys.add((player.name, player.birth_year))
+        self._record_removed_prospect(player)
         self._update_draft_status_label()
         self._refresh_draft()
 
     def _restore_manual_drafted(self) -> None:
+        restored = set(self._manual_drafted_keys)
         self._manual_drafted_keys.clear()
+        self._removed_draft_prospects = [
+            p for p in self._removed_draft_prospects if (p.name, p.birth_year) not in restored
+        ]
         self._update_draft_status_label()
         self._refresh_draft()
 
     def _update_draft_status_label(self) -> None:
+        my_count = len(self._my_draft_picks)
+        my_note = f"  ·  本隊已選 {my_count} 名" if my_count > 0 else ""
         if not self._draft_pool:
+            if my_count > 0:
+                self._draft_status_lbl.configure(
+                    text=f"預覽模式{my_note}（急迫度已即時更新）",
+                    text_color="#34d399",
+                )
+            else:
+                self._draft_status_lbl.configure(
+                    text="尚未掃描選秀池（目前以聯盟新秀預覽）",
+                    text_color=FG_MUTED,
+                )
             return
+        excluded_keys = self._manual_drafted_keys | self._my_draft_pick_keys()
         remaining, removed_by_roster = filter_drafted_prospects(
             self._draft_pool,
             self._all_players,
-            self._manual_drafted_keys,
+            excluded_keys,
         )
         total_removed = self._draft_removed_count + len(removed_by_roster)
         if total_removed > 0:
             self._draft_status_lbl.configure(
-                text=f"選秀池剩餘 {len(remaining)} 名（已自動刪去 {total_removed} 名已被挑走新秀）",
+                text=f"選秀池剩餘 {len(remaining)} 名（已刪去 {total_removed} 名已被挑走{my_note}）",
                 text_color="#34d399",
             )
         else:
             self._draft_status_lbl.configure(
-                text=f"已鎖定實機選秀池：共 {len(remaining)} 名候選新秀（已繞過球探迷霧）",
+                text=f"已鎖定實機選秀池：共 {len(remaining)} 名候選新秀（已繞過球探迷霧{my_note}）",
                 text_color="#34d399",
             )
 
@@ -1053,6 +1309,7 @@ class ScoutingRadarView(ctk.CTkFrame):
         self._draft_pool = list(prospects)
         self._draft_removed_count = 0
         self._manual_drafted_keys.clear()
+        self._removed_draft_prospects.clear()
         if status_text:
             self._draft_status_lbl.configure(text=status_text, text_color="#34d399")
         elif self._draft_pool:
@@ -1073,6 +1330,14 @@ class ScoutingRadarView(ctk.CTkFrame):
             return
         self._draft_pool = list(remaining)
         self._draft_removed_count += len(removed)
+        picks_by_key = {(pk.player.name, pk.player.birth_year): pk for pk in self._my_draft_picks}
+        for p in removed:
+            key = (p.name, p.birth_year)
+            if key in picks_by_key:
+                if p.draft_picked_round is not None:
+                    picks_by_key[key].round_num = p.draft_picked_round
+            else:
+                self._record_removed_prospect(p)
         self._update_draft_status_label()
         if self.tabs.get() == self.TAB_DRAFT:
             self._dirty_tabs[self.TAB_DRAFT] = False
@@ -1190,6 +1455,17 @@ class ScoutingRadarView(ctk.CTkFrame):
         league_ctx: LeagueContext,
         depth_chart: Optional[dict[str, PositionDepth]] = None,
     ) -> None:
+        team_changed = (
+            self._selected_team_id is not None
+            and selected_team_id != self._selected_team_id
+        )
+        year_changed = (
+            bool(self._all_players)
+            and season_year != self._season_year
+        )
+        if team_changed or year_changed:
+            self._my_draft_picks.clear()
+            self._removed_draft_prospects.clear()
         self._all_players = players
         self._selected_team_id = selected_team_id
         self._season_year = season_year
@@ -1208,35 +1484,112 @@ class ScoutingRadarView(ctk.CTkFrame):
             rivals = list(self._all_players)
         return ours, rivals
 
+    def _refresh_picked_panel(self) -> None:
+        picks = self._my_draft_picks
+        if not picks:
+            self._picked_header_lbl.configure(text="本屆已選名單 (0 人)", text_color=FG_MUTED)
+            self._picked_tree.set_rows([])
+            return
+
+        pos_counts: dict[str, int] = {}
+        for pk in picks:
+            pos_counts[pk.position] = pos_counts.get(pk.position, 0) + 1
+        summary = " / ".join(f"{pos}×{cnt}" for pos, cnt in pos_counts.items())
+        self._picked_header_lbl.configure(
+            text=f"本屆已選 {len(picks)} 人 · {summary}",
+            text_color="#34d399",
+        )
+
+        picked_rows: list[tuple[Optional[Player], list[str], str]] = []
+        for idx, pk in enumerate(picks, start=1):
+            p = pk.player
+            rd = pk.round_num if pk.round_num is not None else idx
+            age = p.age(self._season_year)
+            true_star = compute_draft_true_star(p)
+            pot = compute_draft_potential(p, self._season_year, true_star)
+            future_txt = (
+                str(p.draft_future_star)
+                if p.draft_future_star is not None
+                else format_grade_value(pot)
+            )
+            is_dup = pos_counts.get(pk.position, 0) > (2 if pk.position in ("SP", "RP") else 1)
+            tier = "warn" if is_dup else "good"
+            picked_rows.append(
+                (
+                    p,
+                    [
+                        f"#{rd}",
+                        pk.position,
+                        p.name,
+                        str(age) if age > 0 else "-",
+                        str(true_star),
+                        future_txt,
+                    ],
+                    tier,
+                )
+            )
+        self._picked_tree.set_rows(picked_rows)
+
     def _refresh_draft(self) -> None:
         ours, rivals = self._our_and_rival_players()
-        # 優先顯示實機掃描到的選秀會議池 (140人)，並自動過濾已入團/已標記挑走的新秀；
+        my_pick_keys = self._my_draft_pick_keys()
+        excluded_keys = self._manual_drafted_keys | my_pick_keys
+
+        # 優先顯示實機掃描到的選秀會議池 (140人)，並自動過濾已入團/已標記挑走/本隊已選的新秀；
         # 尚未掃描時以他隊 <=23 歲新秀預覽。
         if self._draft_pool:
             pool, _ = filter_drafted_prospects(
                 self._draft_pool,
                 self._all_players,
-                self._manual_drafted_keys,
+                excluded_keys,
             )
             self._update_draft_status_label()
         else:
-            pool = [p for p in rivals if 0 < p.age(self._season_year) <= 23]
+            pool = [
+                p
+                for p in rivals
+                if 0 < p.age(self._season_year) <= 23
+                and (p.name, p.birth_year) not in excluded_keys
+            ]
+            self._update_draft_status_label()
+
         report = build_draft_board(
             ours,
             season_year=self._season_year,
             prospect_pool=pool,
             depth_chart=self._get_depth_chart(),
+            drafted_picks=self._my_draft_picks,
         )
+
+        self._refresh_picked_panel()
+
+        urgent_cnt = len(report.urgent_positions)
+        if self._my_draft_picks:
+            self._gap_header_lbl.configure(
+                text=f"本隊斷層急迫度（已計入本屆指名 · 餘 {urgent_cnt} 急迫）"
+            )
+        else:
+            self._gap_header_lbl.configure(
+                text=f"本隊 Depth Chart 斷層急迫度（{urgent_cnt} 個急迫）"
+            )
 
         gap_rows: list[tuple[Optional[Player], list[str], str]] = []
         for g in report.gaps:
-            tier = "danger" if g.urgency_score >= 75 else "warn" if g.is_urgent else "good"
+            if g.urgency_score >= 75:
+                tier = "danger"
+            elif g.is_urgent:
+                tier = "warn"
+            elif g.drafted_count > 0:
+                tier = "info"
+            else:
+                tier = "good"
             gap_rows.append(
                 (
                     None,
                     [
                         f"{g.position} {g.label_zh}",
                         f"{g.urgency_score}",
+                        f"+{g.drafted_count}" if g.drafted_count > 0 else "-",
                         g.starter_name,
                         str(g.starter_age) if g.starter_age > 0 else "-",
                         f"{g.young_successor_count}人",
@@ -1246,6 +1599,11 @@ class ScoutingRadarView(ctk.CTkFrame):
                 )
             )
         self._gap_tree.set_rows(gap_rows)
+
+        self._draft_fit_pos_map = {
+            (f.player.name, f.player.birth_year): f.matched_position
+            for f in report.prospects
+        }
 
         cat_flt = self._draft_cat_var.get()
         orig_flt = self._draft_origin_var.get()
@@ -1266,6 +1624,7 @@ class ScoutingRadarView(ctk.CTkFrame):
             tier = (
                 "good" if (f.is_urgent_fit and f.star >= 260) else
                 "info" if f.is_urgent_fit else
+                "muted" if f.tag == "本屆已補" else
                 "warn" if f.star >= 290 else "normal"
             )
             p = f.player
